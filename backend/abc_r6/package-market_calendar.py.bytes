@@ -1,0 +1,45 @@
+"""Tokyo Stock Exchange cash-equity calendar and session boundaries."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+HOLIDAY_DATA_PATH = ROOT_DIR / "src" / "data" / "japanHolidays.json"
+YEAR_END_CLOSURES = {(1, 1), (1, 2), (1, 3), (12, 31)}
+
+
+@lru_cache(maxsize=1)
+def load_holiday_data() -> dict[str, Any]:
+    try:
+        payload = json.loads(HOLIDAY_DATA_PATH.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def trading_day_status(value: dt.date) -> dict[str, Any]:
+    if value.weekday() >= 5:
+        return {"isTradingDay": False, "reason": "weekend", "calendarStatus": "available"}
+    if (value.month, value.day) in YEAR_END_CLOSURES:
+        return {"isTradingDay": False, "reason": "year_end", "calendarStatus": "available"}
+
+    record = load_holiday_data().get(str(value.year))
+    if not isinstance(record, dict) or not record.get("complete"):
+        # Fail closed: an unknown holiday year must never be considered open.
+        return {"isTradingDay": False, "reason": "calendar_unavailable", "calendarStatus": "unavailable"}
+
+    holiday_name = (record.get("holidays") or {}).get(value.isoformat())
+    if holiday_name:
+        return {
+            "isTradingDay": False,
+            "reason": "national_holiday",
+            "holidayName": holiday_name,
+            "calendarStatus": "available",
+        }
+    return {"isTradingDay": True, "reason": "business_day", "calendarStatus": "available"}

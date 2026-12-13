@@ -1,0 +1,557 @@
+"""Pure explicit long-only portfolio research. No I/O or order authorization."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext, ROUND_FLOOR
+from .cost_model import amount, integer, calculation_context, evaluate, execution_price, fee, Costs, Target, MAX_AMOUNT
+
+VERSION = 'zen.explicit-portfolio-risk/1'
+ZERO = Decimal(0)
+ONE = Decimal(1)
+QUANTUM = Decimal('0.000000000001')
+
+def label(value):
+    if type(value) is not str or not value.strip() or value != value.strip():
+        raise ValueError('nonempty explicit label required')
+    return value
+
+def timestamp(value):
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError('timezone-aware timestamp required')
+    return value.astimezone(timezone.utc)
+
+def exact_tuple(value, cls):
+    if type(value) is not tuple or any(type(v) is not cls for v in value):
+        raise ValueError('immutable typed tuple required')
+
+def unique(values):
+    if len(values) != len(set(values)): raise ValueError('duplicate identity rejected')
+
+def bounded(value):
+    if not value.is_finite() or not ZERO <= value <= MAX_AMOUNT:
+        raise ValueError('computed aggregate outside supported money domain')
+    return value
+
+def signed(value):
+    if type(value) is Decimal:
+        if not value.is_finite(): raise ValueError('finite signed decimal required')
+        negative = value < ZERO
+        number = amount(value.copy_abs(), maximum=ONE)
+    elif type(value) is str:
+        negative = value.startswith('-')
+        number = amount(value[1:] if negative else value, maximum=ONE)
+    else: raise ValueError('signed exact decimal required')
+    return number.copy_negate() if negative else number
+
+@dataclass(frozen=True)
+class Holding:
+    asset: str
+    sector: str
+    currency: str
+    market: str
+    asof: datetime
+    quantity: int | None = None
+    price: Decimal | None = None
+    weight: Decimal | None = None
+    remaining_risk: Decimal | None = None
+    observation_status: str = 'UNSPECIFIED'
+
+    def __post_init__(self):
+        for key in ('asset','sector','currency','market','observation_status'): label(getattr(self,key))
+        object.__setattr__(self,'asof',timestamp(self.asof))
+        if self.quantity is not None: integer(self.quantity)
+        for key in ('price','weight','remaining_risk'):
+            if getattr(self,key) is not None:
+                object.__setattr__(self,key,amount(getattr(self,key),maximum=ONE if key=='weight' else MAX_AMOUNT))
+
+@dataclass(frozen=True)
+class Cash:
+    currency: str
+    amount: Decimal | None
+    asof: datetime
+    def __post_init__(self):
+        label(self.currency);object.__setattr__(self,'asof',timestamp(self.asof))
+        if self.amount is not None:object.__setattr__(self,'amount',amount(self.amount))
+
+@dataclass(frozen=True)
+class FX:
+    currency: str
+    base_currency: str
+    rate: Decimal | None
+    asof: datetime
+    def __post_init__(self):
+        label(self.currency);label(self.base_currency);object.__setattr__(self,'asof',timestamp(self.asof))
+        if self.rate is not None:object.__setattr__(self,'rate',amount(self.rate,positive=True))
+        if self.currency==self.base_currency and self.rate not in (None,ONE):raise ValueError('identity FX must be one')
+
+@dataclass(frozen=True)
+class Limit:
+    key: str
+    maximum: Decimal | None
+    def __post_init__(self):
+        label(self.key)
+        if self.maximum is not None:object.__setattr__(self,'maximum',amount(self.maximum))
+
+@dataclass(frozen=True)
+class Constraints:
+    total_risk: Decimal | None
+    cash_reserve: Decimal | None
+    assets: tuple[Limit,...]
+    sectors: tuple[Limit,...]
+    currencies: tuple[Limit,...]
+    def __post_init__(self):
+        for key in ('total_risk','cash_reserve'):
+            if getattr(self,key) is not None:object.__setattr__(self,key,amount(getattr(self,key)))
+        for key in ('assets','sectors','currencies'):
+            values=getattr(self,key);exact_tuple(values,Limit);unique(tuple(v.key for v in values))
+
+@dataclass(frozen=True)
+class Portfolio:
+    asof: datetime
+    base_currency: str
+    holdings: tuple[Holding,...]
+    cash: tuple[Cash,...]
+    fx: tuple[FX,...]
+    constraints: Constraints
+    cash_weight: Decimal | None = None
+    evaluated_at: datetime | None = None
+    def __post_init__(self):
+        object.__setattr__(self,'asof',timestamp(self.asof));label(self.base_currency)
+        if self.evaluated_at is not None:object.__setattr__(self,'evaluated_at',timestamp(self.evaluated_at))
+        if type(self.constraints) is not Constraints:raise ValueError('explicit typed constraints required')
+        for key,cls,idkey in (('holdings',Holding,'asset'),('cash',Cash,'currency'),('fx',FX,'currency')):
+            values=getattr(self,key);exact_tuple(values,cls);unique(tuple(getattr(v,idkey) for v in values))
+        if self.cash_weight is not None:object.__setattr__(self,'cash_weight',amount(self.cash_weight,maximum=ONE))
+        if any(f.base_currency!=self.base_currency for f in self.fx):raise ValueError('FX base mismatch')
+
+def rate_for(portfolio,currency):
+    if currency==portfolio.base_currency:return ONE
+    for f in portfolio.fx:
+        if f.currency==currency and f.asof==portfolio.asof:return f.rate
+    return None
+
+def unknown(reason,**details):
+    return dict(status='UNKNOWN',reason=reason,ordersAuthorized=False,**details)
+
+def portfolio_state(portfolio):
+    if type(portfolio) is not Portfolio:raise ValueError('typed portfolio required')
+    if portfolio.evaluated_at is None or portfolio.asof>portfolio.evaluated_at:
+        return unknown('EVALUATION_TIME_MISSING_OR_SNAPSHOT_FUTURE',cash=None,exposures=None,remainingRisk=None)
+    if not portfolio.cash:return unknown('EXPLICIT_CASH_REQUIRED',cash=None,exposures=None,remainingRisk=None)
+    if any(v.asof!=portfolio.asof for v in (*portfolio.holdings,*portfolio.cash,*portfolio.fx)):
+        return unknown('SNAPSHOT_TIME_NOT_ALIGNED',cash=None,exposures=None,remainingRisk=None)
+    with localcontext(calculation_context()):
+        assets={};sectors={};currencies={};cash_currencies={};risk_assets={};cash=ZERO;risk=ZERO
+        for holding in portfolio.holdings:
+            rate=rate_for(portfolio,holding.currency)
+            if holding.quantity is None or holding.price is None or rate is None:
+                return unknown('MONEY_OR_FX_NOT_AVAILABLE',cash=None,exposures=None,remainingRisk=None)
+            value=bounded(holding.price*holding.quantity*rate)
+            assets[holding.asset]=value
+            sectors[holding.sector]=bounded(sectors.get(holding.sector,ZERO)+value)
+            currencies[holding.currency]=bounded(currencies.get(holding.currency,ZERO)+value)
+            if holding.remaining_risk is None:risk_assets[holding.asset]=None
+            else:risk_assets[holding.asset]=bounded(holding.remaining_risk*rate);risk=bounded(risk+risk_assets[holding.asset])
+        for item in portfolio.cash:
+            rate=rate_for(portfolio,item.currency)
+            if item.amount is None or rate is None:return unknown('CASH_OR_FX_NOT_AVAILABLE',cash=None,exposures=None,remainingRisk=None)
+            cash=bounded(cash+item.amount*rate)
+            cash_currencies[item.currency]=item.amount
+        total=bounded(cash+sum(assets.values(),ZERO))
+        risk_known=all(value is not None for value in risk_assets.values())
+        return dict(status='KNOWN' if risk_known else 'UNKNOWN',reason=None if risk_known else 'HELD_RISK_NOT_AVAILABLE',cash=cash,
+                    exposures=dict(assets=assets,sectors=sectors,currencies=currencies),remainingRisk=risk if risk_known else None,
+                    totalValue=total,riskContributions={key:(value/risk if value is not None and risk>ZERO and risk_known else None) for key,value in risk_assets.items()},
+                    cashByCurrency=cash_currencies,currencyTotals={key:bounded(currencies.get(key,ZERO)+cash_currencies.get(key,ZERO)*rate_for(portfolio,key)) for key in set(currencies)|set(cash_currencies)},
+                    observationStatuses={h.asset:h.observation_status for h in portfolio.holdings},ordersAuthorized=False)
+
+def concentration(portfolio):
+    state=portfolio_state(portfolio)
+    with localcontext(calculation_context()):
+        if state['exposures'] is not None:
+            total=state['totalValue']
+            return dict(status='KNOWN' if total>ZERO else 'UNKNOWN',basis='EXPLICIT_MONEY',
+                        assets={k:v/total if total else None for k,v in state['exposures']['assets'].items()},
+                        sectors={k:v/total if total else None for k,v in state['exposures']['sectors'].items()},
+                        currencies={k:v/total if total else None for k,v in state['currencyTotals'].items()},
+                        cashWeight=state['cash']/total if total else None,ordersAuthorized=False)
+        if portfolio.evaluated_at is None or portfolio.asof>portfolio.evaluated_at or any(v.asof!=portfolio.asof for v in (*portfolio.holdings,*portfolio.cash,*portfolio.fx)) or any(h.weight is None for h in portfolio.holdings) or portfolio.cash_weight is None:
+            return unknown('WEIGHTS_OR_TIME_NOT_AVAILABLE',basis='WEIGHTS_ONLY',assets=None,sectors=None,currencies=None,cashWeight=None)
+        if any(c.currency!=portfolio.base_currency for c in portfolio.cash):
+            return unknown('WEIGHT_CASH_CURRENCY_NOT_SUPPORTED',basis='WEIGHTS_ONLY',assets=None,sectors=None,currencies=None,cashWeight=None)
+        if sum((h.weight for h in portfolio.holdings),portfolio.cash_weight)!=ONE:raise ValueError('weights plus explicit cash weight must equal one')
+        sectors={};currencies={portfolio.base_currency:portfolio.cash_weight}
+        for h in portfolio.holdings:
+            sectors[h.sector]=sectors.get(h.sector,ZERO)+h.weight
+            currencies[h.currency]=currencies.get(h.currency,ZERO)+h.weight
+        return dict(status='KNOWN',basis='WEIGHTS_ONLY',assets={h.asset:h.weight for h in portfolio.holdings},sectors=sectors,currencies=currencies,cashWeight=portfolio.cash_weight,ordersAuthorized=False)
+
+@dataclass(frozen=True)
+class Scenario:
+    markets: tuple[str,...]
+    start: datetime
+    end: datetime
+    shock: Decimal
+    cash_treatment: str
+    fee_base: Decimal | None
+    residual_risk_base: Decimal | None
+    def __post_init__(self):
+        if type(self.markets) is not tuple or not self.markets:raise ValueError('explicit market scope required')
+        for value in self.markets:label(value)
+        unique(self.markets);object.__setattr__(self,'start',timestamp(self.start));object.__setattr__(self,'end',timestamp(self.end))
+        if self.start>=self.end:raise ValueError('positive scenario period required')
+        if self.cash_treatment!='UNCHANGED':raise ValueError('only explicit unchanged cash supported')
+        object.__setattr__(self,'shock',signed(self.shock))
+        for key in ('fee_base','residual_risk_base'):
+            if getattr(self,key) is not None:object.__setattr__(self,key,amount(getattr(self,key)))
+
+def stress(portfolio,scenario):
+    if type(scenario) is not Scenario:raise ValueError('typed scenario required')
+    state=portfolio_state(portfolio);weights=concentration(portfolio)
+    assumptions=dict(markets=scenario.markets,start=scenario.start,end=scenario.end,shock=scenario.shock,method='SIMULTANEOUS_UNIFORM_SHOCK',cashTreatment=scenario.cash_treatment,protectionGuaranteed=False)
+    with localcontext(calculation_context()):
+        ratio=None
+        if weights['status']=='KNOWN':ratio=sum((weights['assets'][h.asset] for h in portfolio.holdings if h.market in scenario.markets),ZERO)*scenario.shock
+        if state['exposures'] is None or scenario.fee_base is None or scenario.residual_risk_base is None:
+            return unknown('MONEY_COST_OR_RESIDUAL_RISK_NOT_AVAILABLE',valueChange=None,afterValue=None,ratioChange=ratio,residualRisk=None,assumptions=assumptions)
+        change=sum((state['exposures']['assets'][h.asset] for h in portfolio.holdings if h.market in scenario.markets),ZERO)*scenario.shock-scenario.fee_base
+        after=state['totalValue']+change
+        bounded(after)
+        return dict(status='FIXED_SCENARIO',valueChange=change,afterValue=after,ratioChange=ratio,residualRisk=scenario.residual_risk_base,assumptions=assumptions,ordersAuthorized=False)
+
+def compare_fixed_scenarios(portfolio,scenarios):
+    exact_tuple(scenarios,Scenario)
+    unique(scenarios)
+    if not scenarios:raise ValueError('explicit scenarios required')
+    return dict(status='FIXED_SCENARIO_COMPARISON',scenarios=tuple(stress(portfolio,s) for s in scenarios),
+                residualRiskBasis='CALLER_ASSERTED_NOT_HEDGE_CALCULATED',ordersAuthorized=False)
+
+@dataclass(frozen=True)
+class ReturnWindow:
+    start: datetime
+    end: datetime
+    value: Decimal | None
+    def __post_init__(self):
+        object.__setattr__(self,'start',timestamp(self.start));object.__setattr__(self,'end',timestamp(self.end))
+        if self.start>=self.end:raise ValueError('positive return window required')
+        if self.value is not None:object.__setattr__(self,'value',signed(self.value))
+
+@dataclass(frozen=True)
+class ReturnSeries:
+    asset: str
+    base_currency: str
+    kind: str
+    windows: tuple[ReturnWindow,...]
+    def __post_init__(self):
+        label(self.asset);label(self.base_currency);exact_tuple(self.windows,ReturnWindow)
+        if self.kind!='BASE_CURRENCY_RETURN':raise ValueError('price levels/local returns not accepted')
+        unique(tuple((w.start,w.end) for w in self.windows))
+        if any(b.start<a.end for a,b in zip(self.windows,self.windows[1:])):raise ValueError('ordered nonoverlapping windows required')
+
+def correlation(left,right,*,asof,base_currency):
+    asof=timestamp(asof);label(base_currency)
+    if type(left) is not ReturnSeries or type(right) is not ReturnSeries:raise ValueError('typed returns required')
+    if left.asset==right.asset:raise ValueError('distinct series required')
+    if left.base_currency!=base_currency or right.base_currency!=base_currency:return unknown('RETURN_CURRENCY_MISMATCH',correlation=None)
+    if len(left.windows)<2 or tuple((w.start,w.end) for w in left.windows)!=tuple((w.start,w.end) for w in right.windows):return unknown('RETURN_WINDOWS_NOT_COMMON',correlation=None)
+    if any(w.end>asof or w.value is None for w in (*left.windows,*right.windows)):return unknown('RETURN_MISSING_OR_FUTURE',correlation=None)
+    with localcontext(calculation_context()):
+        xs=tuple(w.value for w in left.windows);ys=tuple(w.value for w in right.windows)
+        mx=sum(xs,ZERO)/len(xs);my=sum(ys,ZERO)/len(ys)
+        xx=sum(((x-mx)**2 for x in xs),ZERO);yy=sum(((y-my)**2 for y in ys),ZERO)
+        if xx==ZERO or yy==ZERO:return unknown('RETURN_VARIANCE_ZERO',correlation=None)
+        value=sum(((x-mx)*(y-my) for x,y in zip(xs,ys)),ZERO)/(xx*yy).sqrt()
+        return dict(status='FIXED_COMMON_RETURN_CORRELATION',correlation=max(-ONE,min(ONE,value)),sampleCount=len(xs),ordersAuthorized=False)
+
+@dataclass(frozen=True)
+class Candidate:
+    priority: int
+    asset: str
+    sector: str
+    currency: str
+    asof: datetime
+    entry: Decimal | None
+    stop: Decimal | None
+    targets: tuple[Target,...]
+    costs: Costs
+    trade_risk: Decimal | None
+    liquidity_quantity: int | None
+    observation_status: str
+    def __post_init__(self):
+        integer(self.priority)
+        for key in ('asset','sector','currency','observation_status'):label(getattr(self,key))
+        object.__setattr__(self,'asof',timestamp(self.asof));exact_tuple(self.targets,Target)
+        if type(self.costs) is not Costs:raise ValueError('shared cost model required')
+        for key in ('entry','stop','trade_risk'):
+            if getattr(self,key) is not None:object.__setattr__(self,key,amount(getattr(self,key),positive=key in ('entry','stop')))
+        if self.liquidity_quantity is not None:integer(self.liquidity_quantity)
+
+def batch(portfolio,candidates):
+    exact_tuple(candidates,Candidate)
+    unique(tuple(c.asset for c in candidates));unique(tuple(c.priority for c in candidates))
+    if tuple(c.priority for c in candidates)!=tuple(sorted(c.priority for c in candidates)):raise ValueError('explicit priority order required')
+    state=portfolio_state(portfolio)
+    rows=[]
+    with localcontext(calculation_context()):
+        if state['status']!='KNOWN' or portfolio.constraints.total_risk is None or portfolio.constraints.cash_reserve is None:
+            return unknown('HELD_MONEY_RISK_OR_LIMITS_NOT_AVAILABLE',candidates=tuple(dict(asset=c.asset,quantity=None,status='UNKNOWN',observationStatus=c.observation_status,ordersAuthorized=False) for c in candidates),reservations=None)
+        cash=state['cash'];risk=state['remainingRisk'];cash_currencies=state['cashByCurrency'].copy()
+        assets=state['exposures']['assets'].copy();sectors=state['exposures']['sectors'].copy();currencies=state['exposures']['currencies'].copy()
+        limits=portfolio.constraints
+        maps=tuple({v.key:v.maximum for v in getattr(limits,key)} for key in ('assets','sectors','currencies'))
+        for h in portfolio.holdings:
+            if any(mapping.get(key) is None for mapping,key in zip(maps,(h.asset,h.sector,h.currency))):
+                return unknown('HELD_CONCENTRATION_LIMIT_MISSING',candidates=tuple(dict(asset=c.asset,quantity=None,status='UNKNOWN',observationStatus=c.observation_status,ordersAuthorized=False) for c in candidates),reservations=None)
+        held_breach=(risk>limits.total_risk or cash<limits.cash_reserve or
+                     any(value>maps[0][key] for key,value in assets.items()) or
+                     any(value>maps[1][key] for key,value in sectors.items()) or
+                     any(value>maps[2][key] for key,value in currencies.items()))
+        if held_breach:
+            return dict(status='HELD_LIMIT_BREACH',candidates=tuple(dict(asset=c.asset,status='WAIT',quantity=0,reason='HELD_LIMIT_BREACH',observationStatus=c.observation_status,ordersAuthorized=False) for c in candidates),reservations=None,ordersAuthorized=False)
+        for c in candidates:
+            rate=rate_for(portfolio,c.currency)
+            caps=(maps[0].get(c.asset),maps[1].get(c.sector),maps[2].get(c.currency))
+            common=dict(asset=c.asset,priority=c.priority,observationStatus=c.observation_status,ordersAuthorized=False)
+            for h in portfolio.holdings:
+                if h.asset==c.asset and (h.sector!=c.sector or h.currency!=c.currency):raise ValueError('held asset identity metadata mismatch')
+            if c.asof!=portfolio.asof or rate is None or c.entry is None or c.stop is None or c.trade_risk is None or c.liquidity_quantity is None or c.currency not in cash_currencies or any(v is None for v in caps):
+                rows.append(dict(common,status='UNKNOWN',quantity=None,reason='CANDIDATE_TIME_MONEY_FX_OR_LIMIT_MISSING'));continue
+            # Caps reserve total money in base currency. Forward only conservative
+            # down-rounded local budgets, never an inferred monetary holding.
+            remaining_cash=max(ZERO,cash-limits.cash_reserve)
+            remaining_risk=max(ZERO,limits.total_risk-risk)
+            asset_budget=max(ZERO,caps[0]-assets.get(c.asset,ZERO))
+            sector_budget=max(ZERO,caps[1]-sectors.get(c.sector,ZERO))
+            currency_budget=max(ZERO,caps[2]-currencies.get(c.currency,ZERO))
+            local=lambda value:min(MAX_AMOUNT,value/rate).quantize(QUANTUM,rounding=ROUND_FLOOR)
+            result=evaluate(entry=c.entry,stop=c.stop,targets=c.targets,costs=c.costs,
+                            limits=dict(riskBudget=min(c.trade_risk,local(remaining_risk)),cashAvailable=min(cash_currencies[c.currency],local(remaining_cash)),
+                                        positionBudget=local(min(asset_budget,currency_budget)),sectorBudget=local(sector_budget),liquidityQuantity=c.liquidity_quantity))
+            quantity=result['quantity']
+            if quantity is None or quantity==0:
+                rows.append(dict(common,status='UNKNOWN' if quantity is None else 'WAIT',quantity=quantity,reason=result['state'],costResult=result));continue
+            projection=result['projection']
+            used_cash=bounded(Decimal(projection['cashRequired'])*rate)
+            used_risk=bounded(Decimal(projection['modeledStopLoss'])*rate)
+            exposure=bounded(Decimal(projection['positionNotional'])*rate)
+            cash=bounded(cash-used_cash);risk=bounded(risk+used_risk)
+            cash_currencies[c.currency]=bounded(cash_currencies[c.currency]-Decimal(projection['cashRequired']))
+            assets[c.asset]=bounded(assets.get(c.asset,ZERO)+exposure)
+            sectors[c.sector]=bounded(sectors.get(c.sector,ZERO)+exposure)
+            currencies[c.currency]=bounded(currencies.get(c.currency,ZERO)+exposure)
+            rows.append(dict(common,status='RESERVED_FIXED_LIMITS',quantity=quantity,cashReserved=used_cash,riskReserved=used_risk,costResult=result))
+        return dict(status='FIXED_BATCH_RESERVATIONS' if all(r['status']!='UNKNOWN' for r in rows) else 'UNKNOWN',candidates=tuple(rows),
+                    reservations=dict(cashRemaining=cash,cashByCurrency=cash_currencies,riskUsed=risk,assets=assets,sectors=sectors,currencies=currencies),ordersAuthorized=False)
+
+def covariance_risk(portfolio,series,*,cash_assumption):
+    """Sample-window variance attribution, NOT annualized volatility or optimization."""
+    exact_tuple(series,ReturnSeries);unique(tuple(s.asset for s in series))
+    if cash_assumption!='ZERO_BASE_CURRENCY_RETURN':
+        return unknown('EXPLICIT_ZERO_CASH_RETURN_ASSUMPTION_REQUIRED',variance=None,contributions=None)
+    weights=concentration(portfolio)
+    if weights['status']!='KNOWN':return unknown('PORTFOLIO_WEIGHTS_NOT_AVAILABLE',variance=None,contributions=None)
+    assets=tuple(h.asset for h in portfolio.holdings)
+    if not assets or set(s.asset for s in series)!=set(assets):
+        return unknown('COMPLETE_HELD_RETURN_SERIES_REQUIRED',variance=None,contributions=None)
+    by_asset={s.asset:s for s in series};ordered=tuple(by_asset[a] for a in assets)
+    windows=tuple((w.start,w.end) for w in ordered[0].windows)
+    if len(windows)<2 or any(tuple((w.start,w.end) for w in s.windows)!=windows for s in ordered):
+        return unknown('RETURN_WINDOWS_NOT_COMMON',variance=None,contributions=None)
+    if any(s.base_currency!=portfolio.base_currency for s in ordered):
+        return unknown('RETURN_CURRENCY_MISMATCH',variance=None,contributions=None)
+    if any(w.end>portfolio.asof or w.value is None for s in ordered for w in s.windows):
+        return unknown('RETURN_MISSING_OR_FUTURE',variance=None,contributions=None)
+    with localcontext(calculation_context()):
+        values={s.asset:tuple(w.value for w in s.windows) for s in ordered}
+        means={a:sum(values[a],ZERO)/len(windows) for a in assets}
+        matrix={a:{b:sum(((x-means[a])*(y-means[b]) for x,y in zip(values[a],values[b])),ZERO)/(len(windows)-1) for b in assets} for a in assets}
+        contribution={a:weights['assets'][a]*sum((matrix[a][b]*weights['assets'][b] for b in assets),ZERO) for a in assets}
+        variance=sum(contribution.values(),ZERO)
+        if variance<=ZERO:return unknown('PORTFOLIO_VARIANCE_NONPOSITIVE',variance=None,contributions=None)
+        return dict(status='FIXED_SAMPLE_VARIANCE_ATTRIBUTION',variance=variance,covariance=matrix,
+                    contributions=contribution,fractions={a:contribution[a]/variance for a in assets},
+                    weights=weights['assets'].copy(),cashWeight=weights['cashWeight'],cashContribution=ZERO,
+                    cashAssumption=cash_assumption,windows=windows,sampleCount=len(windows),
+                    normalization='SAMPLE_N_MINUS_ONE',annualized=False,measure='VARIANCE_W_SIGMA_W',ordersAuthorized=False)
+
+@dataclass(frozen=True)
+class AssetIdentity:
+    asset: str
+    kind: str
+    def __post_init__(self):
+        label(self.asset);label(self.kind)
+        if self.kind not in ('DIRECT','ETF'):raise ValueError('explicit DIRECT or ETF identity required')
+
+@dataclass(frozen=True)
+class Constituent:
+    asset: str
+    sector: str
+    currency: str
+    market: str
+    kind: str
+    weight: Decimal | None
+    def __post_init__(self):
+        for key in ('asset','sector','currency','market'):label(getattr(self,key))
+        label(self.kind)
+        if self.kind not in ('DIRECT','ETF'):raise ValueError('explicit constituent identity required')
+        if self.weight is not None:object.__setattr__(self,'weight',amount(self.weight,maximum=ONE))
+
+@dataclass(frozen=True)
+class ETFDisclosure:
+    etf: str
+    asof: datetime
+    published_at: datetime
+    source: str
+    complete: bool
+    constituents: tuple[Constituent,...]
+    def __post_init__(self):
+        label(self.etf);label(self.source)
+        for key in ('asof','published_at'):object.__setattr__(self,key,timestamp(getattr(self,key)))
+        if type(self.complete) is not bool:raise ValueError('strict observed completeness boolean required')
+        exact_tuple(self.constituents,Constituent);unique(tuple(c.asset for c in self.constituents))
+
+def etf_lookthrough(portfolio,identities,disclosures):
+    """Caller-observed terminal constituents only; no guessed/missing overlap."""
+    exact_tuple(identities,AssetIdentity);exact_tuple(disclosures,ETFDisclosure)
+    unique(tuple(i.asset for i in identities));unique(tuple(d.etf for d in disclosures))
+    weights=concentration(portfolio)
+    if weights['status']!='KNOWN':return unknown('PORTFOLIO_WEIGHTS_NOT_AVAILABLE',overlap=None,underlying=None)
+    held={h.asset:h for h in portfolio.holdings};kinds={i.asset:i.kind for i in identities}
+    if set(kinds)!=set(held):return unknown('COMPLETE_HELD_ASSET_IDENTITIES_REQUIRED',overlap=None,underlying=None)
+    etfs={a for a in held if kinds[a]=='ETF'};data={d.etf:d for d in disclosures}
+    if set(data)!=etfs:return unknown('COMPLETE_ETF_DISCLOSURES_REQUIRED',overlap=None,underlying=None)
+    # Reconcile the complete identity graph before any zero-exposure filtering.
+    # A known ETF cannot become a terminal DIRECT leaf in another disclosure.
+    registry=kinds.copy()
+    terminal_metadata={a:(h.sector,h.currency,h.market) for a,h in held.items() if kinds[a]=='DIRECT'}
+    for d in disclosures:
+        for c in d.constituents:
+            if c.asset==d.etf:raise ValueError('ETF self-reference rejected')
+            if c.asset in registry and registry[c.asset]!=c.kind:
+                raise ValueError('conflicting constituent identity kind')
+            registry[c.asset]=c.kind
+            if c.kind=='DIRECT':
+                metadata=(c.sector,c.currency,c.market)
+                if c.asset in terminal_metadata and terminal_metadata[c.asset]!=metadata:
+                    raise ValueError('conflicting underlying identity metadata')
+                terminal_metadata[c.asset]=metadata
+    with localcontext(calculation_context()):
+        for d in disclosures:
+            if d.asof!=portfolio.asof or d.published_at<d.asof or d.published_at>portfolio.evaluated_at:
+                return unknown('ETF_DISCLOSURE_TIME_NOT_CURRENT_OR_PUBLISHED',overlap=None,underlying=None)
+            if not d.complete or not d.constituents or any(c.weight is None for c in d.constituents) or sum((c.weight for c in d.constituents),ZERO)!=ONE:
+                return unknown('ETF_CONSTITUENTS_NOT_COMPLETE',overlap=None,underlying=None)
+            if any(c.kind!='DIRECT' for c in d.constituents):
+                return unknown('ETF_NESTED_CONSTITUENTS_UNRESOLVED',overlap=None,underlying=None)
+        money=portfolio_state(portfolio)
+        rows={}
+        for asset,h in held.items():
+            if weights['assets'][asset]==ZERO:continue
+            leaves=data[asset].constituents if kinds[asset]=='ETF' else (Constituent(asset,h.sector,h.currency,h.market,'DIRECT',ONE),)
+            for leaf in leaves:
+                if leaf.weight==ZERO:continue
+                metadata=(leaf.sector,leaf.currency,leaf.market)
+                if leaf.asset in rows and rows[leaf.asset]['metadata']!=metadata:raise ValueError('conflicting underlying identity metadata')
+                row=rows.setdefault(leaf.asset,dict(metadata=metadata,weight=ZERO,amount=ZERO if money['exposures'] is not None else None,sources=[]))
+                row['weight']+=weights['assets'][asset]*leaf.weight
+                if row['amount'] is not None:row['amount']=bounded(row['amount']+money['exposures']['assets'][asset]*leaf.weight)
+                row['sources'].append(asset)
+        result={a:dict(sector=r['metadata'][0],currency=r['metadata'][1],market=r['metadata'][2],weight=r['weight'],amount=r['amount'],sources=tuple(r['sources'])) for a,r in rows.items()}
+        overlaps=tuple(sorted(a for a,r in rows.items() if len(r['sources'])>1))
+        return dict(status='FIXED_COMPLETE_CALLER_LOOKTHROUGH',underlying=result,overlap=overlaps,
+                    cashWeight=weights['cashWeight'],disclosures=tuple(dict(etf=d.etf,asof=d.asof,publishedAt=d.published_at,source=d.source) for d in disclosures),
+                    completenessBasis='CALLER_OBSERVED_TERMINAL_CONSTITUENTS_NOT_PROVIDER_VERIFIED',ordersAuthorized=False)
+
+@dataclass(frozen=True)
+class SellInstruction:
+    asset: str
+    quantity: int
+    asof: datetime
+    costs: Costs | None
+    liquidity_quantity: int | None
+    def __post_init__(self):
+        label(self.asset);integer(self.quantity)
+        object.__setattr__(self,'asof',timestamp(self.asof))
+        if self.costs is not None and type(self.costs) is not Costs:raise ValueError('shared typed costs required')
+        if self.liquidity_quantity is not None:integer(self.liquidity_quantity)
+        if self.costs is not None and self.quantity%self.costs.lot:raise ValueError('sell quantity must be whole lots')
+
+@dataclass(frozen=True)
+class SellAlternative:
+    name: str
+    sells: tuple[SellInstruction,...]
+    def __post_init__(self):
+        label(self.name);exact_tuple(self.sells,SellInstruction);unique(tuple(s.asset for s in self.sells))
+
+def compare_sell_alternatives(portfolio,alternatives,*,scenario,risk_assumption):
+    """Fixed caller sell quantities; comparison only, no generated orders or buys."""
+    exact_tuple(alternatives,SellAlternative);unique(tuple(a.name for a in alternatives))
+    if not alternatives:raise ValueError('explicit alternatives required')
+    if type(scenario) is not Scenario:raise ValueError('explicit typed fixed scenario required')
+    if risk_assumption!='LINEAR_QUANTITY_PRO_RATA':
+        return unknown('EXPLICIT_LINEAR_HELD_RISK_ASSUMPTION_REQUIRED',alternatives=None)
+    state=portfolio_state(portfolio);limits=portfolio.constraints
+    if state['status']!='KNOWN' or limits.total_risk is None or limits.cash_reserve is None:
+        return unknown('HELD_MONEY_RISK_OR_CONSTRAINTS_NOT_AVAILABLE',alternatives=None)
+    held={h.asset:h for h in portfolio.holdings}
+    maps=tuple({v.key:v.maximum for v in getattr(limits,key)} for key in ('assets','sectors','currencies'))
+    if any(any(mapping.get(key) is None for mapping,key in zip(maps,(h.asset,h.sector,h.currency))) for h in portfolio.holdings):
+        return unknown('HELD_CONCENTRATION_LIMIT_MISSING',alternatives=None)
+    results=[]
+    with localcontext(calculation_context()):
+        for alternative in alternatives:
+            cash_local=state['cashByCurrency'].copy();quantities={a:h.quantity for a,h in held.items()};trades=[];burden=ZERO;failure=None
+            for sell in alternative.sells:
+                if sell.asset not in held:raise ValueError('cannot sell unheld asset or introduce buy')
+                h=held[sell.asset]
+                if sell.quantity>h.quantity:raise ValueError('oversell rejected')
+                if sell.asof!=portfolio.asof:failure='SELL_TIME_NOT_CURRENT';break
+                if sell.quantity==0:trades.append(dict(asset=sell.asset,quantity=0,status='NO_EXECUTION',netProceeds=ZERO,ordersAuthorized=False));continue
+                if sell.costs is None or sell.liquidity_quantity is None:failure='SELL_COST_OR_LIQUIDITY_MISSING';break
+                if h.currency not in cash_local or rate_for(portfolio,h.currency) is None:failure='SAME_CURRENCY_CASH_OR_FX_MISSING';break
+                if sell.quantity>sell.liquidity_quantity:failure='SELL_LIQUIDITY_LIMIT';break
+                try:
+                    price=execution_price(h.price,'sell',sell.costs)
+                    gross=price*sell.quantity;charge=fee(gross,sell.costs.sell,sell.costs)
+                except ValueError:
+                    failure='SHARED_SELL_COST_DOMAIN_UNSUPPORTED';break
+                net=gross-charge
+                if net<ZERO:failure='SELL_NET_PROCEEDS_NEGATIVE';break
+                if cash_local[h.currency]+net>MAX_AMOUNT:failure='DERIVED_LOCAL_CASH_DOMAIN_UNSUPPORTED';break
+                cash_local[h.currency]=bounded(cash_local[h.currency]+net)
+                quantities[h.asset]-=sell.quantity
+                rate=rate_for(portfolio,h.currency)
+                cost=bounded((h.price*sell.quantity-net)*rate);burden=bounded(burden+cost)
+                trades.append(dict(asset=h.asset,quantity=sell.quantity,executionPrice=price,fee=charge,netProceeds=net,currency=h.currency,baseCostBurden=cost,ordersAuthorized=False))
+            if failure:
+                failed=unknown(failure,name=alternative.name,after=None)
+                if failure in ('SELL_LIQUIDITY_LIMIT','SELL_NET_PROCEEDS_NEGATIVE'):failed['status']='BLOCKED_SELL_TERMS'
+                results.append(failed);continue
+            assets={};sectors={};currencies={};risk=ZERO
+            for a,h in held.items():
+                rate=rate_for(portfolio,h.currency)
+                value=bounded(h.price*quantities[a]*rate);assets[a]=value
+                sectors[h.sector]=bounded(sectors.get(h.sector,ZERO)+value)
+                currencies[h.currency]=bounded(currencies.get(h.currency,ZERO)+value)
+                # Internal calculated risk stays full-context Decimal, not coerced back
+                # into the external <=12dp Holding input contract.
+                risk=bounded(risk+(h.remaining_risk*quantities[a]/h.quantity*rate if h.quantity else h.remaining_risk*rate))
+            cash=bounded(sum((v*rate_for(portfolio,c) for c,v in cash_local.items()),ZERO))
+            equity=bounded(cash+sum(assets.values(),ZERO))
+            currency_totals={c:bounded(currencies.get(c,ZERO)+cash_local.get(c,ZERO)*rate_for(portfolio,c)) for c in set(currencies)|set(cash_local)}
+            violation=[]
+            if cash<limits.cash_reserve:violation.append('CASH_RESERVE')
+            if risk>limits.total_risk:violation.append('TOTAL_RISK')
+            for category,exposures,mapping in zip(('ASSET','SECTOR','INVESTED_CURRENCY'),(assets,sectors,currencies),maps):
+                violation.extend(category+':'+key for key,value in exposures.items() if value>mapping[key])
+            concentration_after=dict(status='KNOWN' if equity else 'UNKNOWN',basis='EXPLICIT_MONEY',assets={a:v/equity if equity else None for a,v in assets.items()},sectors={a:v/equity if equity else None for a,v in sectors.items()},currencies={a:v/equity if equity else None for a,v in currency_totals.items()},cashWeight=cash/equity if equity else None)
+            if scenario.fee_base is None or scenario.residual_risk_base is None:
+                after_stress=unknown('EXPLICIT_SCENARIO_COST_OR_RESIDUAL_MISSING',valueChange=None,afterValue=None,residualRisk=None)
+            else:
+                change=sum((assets[h.asset] for h in portfolio.holdings if h.market in scenario.markets),ZERO)*scenario.shock-scenario.fee_base
+                after_value=equity+change
+                if after_value<ZERO:after_stress=unknown('SCENARIO_EQUITY_NEGATIVE',valueChange=None,afterValue=None,residualRisk=None)
+                else:after_stress=dict(status='FIXED_SCENARIO',valueChange=change,afterValue=bounded(after_value),residualRisk=scenario.residual_risk_base,residualRiskBasis='CALLER_ASSERTED_NOT_HEDGE_CALCULATED',ordersAuthorized=False)
+            results.append(dict(name=alternative.name,status='BLOCKED_CONSTRAINTS' if violation else ('UNKNOWN_SCENARIO' if after_stress['status']=='UNKNOWN' else 'FIXED_SELL_COMPARISON'),constraintViolations=tuple(violation),trades=tuple(trades),
+                                after=dict(asof=portfolio.asof,baseCurrency=portfolio.base_currency,quantities=quantities,cash=cash,cashByCurrency=cash_local,equity=equity,exposures=dict(assets=assets,sectors=sectors,currencies=currencies),concentration=concentration_after,remainingModeledHeldRisk=risk,observationStatuses=state['observationStatuses'].copy(),stress=after_stress),
+                                costBurden=burden,riskAssumption=risk_assumption,ordersAuthorized=False))
+        return dict(status='FIXED_CALLER_SELL_ALTERNATIVES',baselineEquity=state['totalValue'],alternatives=tuple(results),scenarioAssumptions=dict(markets=scenario.markets,start=scenario.start,end=scenario.end,shock=scenario.shock,cashTreatment=scenario.cash_treatment),ordersAuthorized=False)

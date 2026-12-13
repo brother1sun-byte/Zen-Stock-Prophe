@@ -1,0 +1,56 @@
+"""Evidence gate for the paper engine's explicitly required current-day news.
+
+This does not certify provider authenticity or reconstruct historical inputs.
+The caller supplies one evaluation clock and its existing input cutoff.
+"""
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any
+
+from material_event_service import JST, material_tone
+
+
+def _aware_datetime(value: Any) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(JST)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def has_current_day_official_material(
+    material: Any, *, now: dt.datetime, input_cutoff: Any,
+) -> bool:
+    """False means the required news is not established, never a safe default."""
+    if not isinstance(material, dict) or material.get('available') is not True:
+        return False
+    if material.get('hasNegative') is not False or material.get('freshnessVerdict') != 'fresh':
+        return False
+    if not isinstance(now, dt.datetime) or now.tzinfo is None or now.utcoffset() is None:
+        return False
+    current = now.astimezone(JST)
+    cutoff = _aware_datetime(input_cutoff)
+    if cutoff is None or cutoff > current:
+        return False
+    items = material.get('items')
+    if not isinstance(items, list):
+        return False
+    confirmed = False
+    for item in items:
+        if not isinstance(item, dict) or item.get('sourceKind') != 'official_primary':
+            continue
+        title, source = item.get('title'), item.get('source')
+        if not isinstance(title, str) or not title.strip() or not isinstance(source, str) or not source.strip():
+            continue
+        published = _aware_datetime(item.get('publishedAt'))
+        if published is None or published.date() != current.date() or published > cutoff:
+            continue
+        if item.get('tone') == 'negative' or material_tone(title) == 'negative':
+            return False
+        confirmed = True
+    return confirmed

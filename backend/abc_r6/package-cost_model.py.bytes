@@ -1,0 +1,205 @@
+"""Pure long-only cost/quantity research model; no order or inferred inputs."""
+from dataclasses import dataclass
+from decimal import (Decimal, Context, localcontext, ROUND_CEILING, ROUND_FLOOR,
+                     ROUND_HALF_EVEN, InvalidOperation, DivisionByZero, Overflow)
+from fractions import Fraction
+from math import lcm
+import re
+
+VERSION = 'zen.long-cost/1'
+ZERO = Decimal(0)
+ONE = Decimal(1)
+MAX_AMOUNT = Decimal('1000000000000000000')
+
+
+def calculation_context():
+    return Context(prec=64, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999,
+                   capitals=1, clamp=0, flags=[],
+                   traps=[InvalidOperation, DivisionByZero, Overflow])
+
+
+def amount(value, *, positive=False, maximum=MAX_AMOUNT):
+    if type(value) is int:
+        value = str(value)
+    if type(value) is Decimal:
+        if not value.is_finite() or value.as_tuple().exponent < -12:
+            raise ValueError('finite amount with at most twelve decimal places required')
+        result = value
+    elif type(value) is str and re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.[0-9]{1,12})?', value):
+        result = Decimal(value)
+    else:
+        raise ValueError('explicit exact decimal amount required; floats and booleans rejected')
+    if not ZERO <= result <= maximum or (positive and result == ZERO):
+        raise ValueError('amount out of bounds')
+    return result
+
+
+def integer(value, *, positive=False):
+    if type(value) is not int or not (int(positive) <= value <= 1000000000):
+        raise ValueError('bounded whole quantity required')
+    return value
+
+
+@dataclass(frozen=True)
+class Fee:
+    fixed: Decimal
+    minimum: Decimal
+    bps: Decimal
+
+    def __post_init__(self):
+        for key in ('fixed', 'minimum', 'bps'):
+            object.__setattr__(self, key, amount(getattr(self, key)))
+        if self.bps > 10000:
+            raise ValueError('fee bps exceeds 10000')
+
+
+@dataclass(frozen=True)
+class Costs:
+    buy: Fee
+    sell: Fee
+    full_spread_bps: Decimal
+    slippage_bps: Decimal
+    tick: Decimal
+    cash_quantum: Decimal
+    lot: int
+
+    def __post_init__(self):
+        if type(self.buy) is not Fee or type(self.sell) is not Fee:
+            raise ValueError('explicit buy and sell fee models required')
+        for key in ('full_spread_bps', 'slippage_bps', 'tick', 'cash_quantum'):
+            object.__setattr__(self, key, amount(getattr(self, key), positive=key in ('tick', 'cash_quantum')))
+        integer(self.lot, positive=True)
+        if Fraction(self.full_spread_bps) / 2 + Fraction(self.slippage_bps) >= 10000:
+            raise ValueError('adverse price adjustment must remain below 100 percent')
+
+
+@dataclass(frozen=True)
+class Target:
+    price: Decimal
+    allocation: Decimal
+
+    def __post_init__(self):
+        object.__setattr__(self, 'price', amount(self.price, positive=True))
+        object.__setattr__(self, 'allocation', amount(self.allocation, positive=True))
+        if self.allocation > ONE:
+            raise ValueError('allocation above one')
+
+
+def _rounded(value, quantum, direction):
+    return (value / quantum).to_integral_value(rounding=direction) * quantum
+
+
+def execution_price(price, side, costs):
+    if side not in ('buy', 'sell') or type(costs) is not Costs:
+        raise ValueError('explicit side and costs required')
+    with localcontext(calculation_context()):
+        adjustment = (costs.full_spread_bps / 2 + costs.slippage_bps) / 10000
+        sign = ONE if side == 'buy' else -ONE
+        result = _rounded(amount(price, positive=True) * (ONE + sign * adjustment), costs.tick,
+                         ROUND_CEILING if side == 'buy' else ROUND_FLOOR)
+        if not result.is_finite() or result <= ZERO:
+            raise ValueError('adjusted execution price is nonpositive')
+        return result
+
+
+def fee(notional, model, costs):
+    if type(model) is not Fee or type(costs) is not Costs:
+        raise ValueError('explicit fee and cost models required')
+    with localcontext(calculation_context()):
+        notional = amount(notional, maximum=Decimal('3000000000000000000000000000'))
+        result = _rounded(max(model.minimum, model.fixed + notional * model.bps / 10000),
+                          costs.cash_quantum, ROUND_CEILING)
+        if not result.is_finite():
+            raise ValueError('nonfinite fee result')
+        return result
+
+
+def validate_plan(entry, stop, targets, costs):
+    if type(costs) is not Costs or type(targets) is not tuple or not targets or len(targets) > 8:
+        raise ValueError('explicit costs and one to eight immutable targets required')
+    if any(type(t) is not Target for t in targets):
+        raise ValueError('typed targets required')
+    entry, stop = amount(entry, positive=True), amount(stop, positive=True)
+    if stop >= entry or any(t.price <= entry for t in targets):
+        raise ValueError('long stop must be below entry and targets above entry')
+    if sum((Fraction(t.allocation) for t in targets), Fraction(0)) != 1:
+        raise ValueError('target allocations must sum to one')
+    return entry, stop
+
+
+def projection(quantity, entry, stop, targets, costs):
+    entry, stop = validate_plan(entry, stop, targets, costs)
+    integer(quantity, positive=True)
+    if quantity % costs.lot:
+        raise ValueError('quantity must be a lot multiple')
+    with localcontext(calculation_context()):
+        buy_price = execution_price(entry, 'buy', costs)
+        stop_price = execution_price(stop, 'sell', costs)
+        initial = buy_price * quantity
+        buy_fee = fee(initial, costs.buy, costs)
+        cash = initial + buy_fee
+        stop_net = stop_price * quantity - fee(stop_price * quantity, costs.sell, costs)
+        exits = []
+        for target in targets:
+            shares = quantity * target.allocation
+            if shares != shares.to_integral_value() or int(shares) % costs.lot:
+                raise ValueError('partial target quantities must remain whole lots')
+            shares = int(shares)
+            price = execution_price(target.price, 'sell', costs)
+            exits.append(price * shares - fee(price * shares, costs.sell, costs))
+        loss = cash - stop_net
+        profit = sum(exits, ZERO) - cash
+        if loss <= ZERO:
+            raise ValueError('nonpositive modeled loss')
+        result = {'cashRequired': cash, 'positionNotional': initial, 'modeledStopLoss': loss,
+                'targetNetProfit': profit, 'netRR': profit / loss,
+                'buyPrice': buy_price, 'stopSellPrice': stop_price, 'buyFee': buy_fee}
+        if any(not value.is_finite() for value in result.values()):
+            raise ValueError('nonfinite projection')
+        return result
+
+
+def evaluate(*, entry, stop, targets, costs, limits):
+    """Limits are caller-supplied remaining budgets, never AI defaults.
+
+    Stop loss is a modeled scenario, not a guaranteed maximum. Concentration and
+    liquidity limits must already be expressed in the same currency/whole shares.
+    Actual fills, FX, dates/provenance and portfolio aggregate validation belong
+    to the integration adapter, not this fixed-input model.
+    """
+    entry, stop = validate_plan(entry, stop, targets, costs)
+    required = {'riskBudget', 'cashAvailable', 'positionBudget', 'sectorBudget', 'liquidityQuantity'}
+    if type(limits) is not dict or set(limits) != required:
+        raise ValueError('exact remaining-budget fields required')
+    missing = sorted(k for k in required if limits[k] is None)
+    budgets = {k: amount(limits[k]) for k in required - {'liquidityQuantity'} if limits[k] is not None}
+    maximum = integer(limits['liquidityQuantity']) if limits['liquidityQuantity'] is not None else None
+    if missing:
+        return {'version': VERSION, 'state': 'UNKNOWN', 'quantity': None,
+                'reasons': ['MISSING_' + k for k in missing], 'projection': None, 'ordersAuthorized': False}
+    step = costs.lot * lcm(*(Fraction(t.allocation).denominator for t in targets))
+    with localcontext(calculation_context()):
+        def allowed(q):
+            p = projection(q, entry, stop, targets, costs)
+            return (p['modeledStopLoss'] <= budgets['riskBudget'] and
+                    p['cashRequired'] <= budgets['cashAvailable'] and
+                    p['positionNotional'] <= min(budgets['positionBudget'], budgets['sectorBudget']))
+        low, high = 0, maximum // step
+        while low < high:
+            middle = (low + high + 1) // 2
+            if allowed(middle * step):
+                low = middle
+            else:
+                high = middle - 1
+        q = low * step
+        if not q:
+            return {'version': VERSION, 'state': 'WAIT', 'quantity': 0,
+                    'reasons': ['NO_AFFORDABLE_COMPLETE_TARGET_LOT'], 'projection': None, 'ordersAuthorized': False}
+        p = projection(q, entry, stop, targets, costs)
+        if p['targetNetProfit'] <= ZERO:
+            return {'version': VERSION, 'state': 'WAIT', 'quantity': 0,
+                    'reasons': ['NONPOSITIVE_NET_TARGET_PROFIT'], 'projection': {k: str(v) for k, v in p.items()}, 'ordersAuthorized': False}
+        return {'version': VERSION, 'state': 'PASS_FIXED_COST_LIMITS', 'quantity': q,
+                'reasons': [], 'projection': {k: str(v) for k, v in p.items()},
+                'quantityStep': step, 'ordersAuthorized': False,
+                'limitScope': 'caller-asserted remaining budgets; no aggregate/FX/provenance/fill proof'}

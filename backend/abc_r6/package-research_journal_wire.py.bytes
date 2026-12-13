@@ -1,0 +1,215 @@
+"""Bounded caller snapshots; pure engine delegation, no I/O or adoption."""
+import re
+from datetime import datetime, timezone
+from decimal import Decimal
+from . import research_engine as research
+from . import journal_contract as journal
+from . import evaluation_contract as evaluation
+from .cost_model import amount, MAX_AMOUNT
+
+ENGINE_SOURCES = {
+    'research_engine.py': '275471E821E72281D89E8EACCE49E1D2E26B07539552C807E0ED07D40C56147D',
+    'journal_contract.py': '8852F3B26E5794912EAFD79C0E8CDE248A0948C7E38E90F59576184A275362A9',
+    'evaluation_contract.py': '4FE6CE93C6645628D073CA759704379CCED9A48AD3CE12ACCE2CE106A2D5961C',
+}
+
+def fields(value, keys):
+    if type(value) is not dict or set(value) != set(keys):
+        raise ValueError('exact wire object fields required')
+    return value
+
+def text(value):
+    if type(value) is not str or not value.strip() or value != value.strip() or len(value) > 256:
+        raise ValueError('bounded wire identifier required')
+    return value
+
+def rows(value, maximum):
+    if type(value) is not list or len(value) > maximum:
+        raise ValueError('bounded wire array required')
+    return value
+
+def integer(value, maximum, *, nullable=False, positive=False):
+    if value is None and nullable:
+        return None
+    if type(value) is not int or not int(positive) <= value <= maximum:
+        raise ValueError('bounded strict wire integer required')
+    return value
+
+def boolean(value, *, nullable=False):
+    if value is None and nullable:
+        return None
+    if type(value) is not bool:
+        raise ValueError('strict wire boolean required')
+    return value
+
+def money(value, *, nullable=False):
+    if value is None and nullable:
+        return None
+    if type(value) is not str or len(value) > 40 or not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.[0-9]{1,12})?', value):
+        raise ValueError('explicit nonnegative decimal string required; no observed float conversion')
+    return amount(Decimal(value), maximum=MAX_AMOUNT)
+
+def stamp(value, decision=None, *, nullable=False):
+    if value is None and nullable:
+        return None
+    if type(value) is not str or len(value) > 64:
+        raise ValueError('bounded aware time string required')
+    result = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError('aware wire time required')
+    try:
+        result = result.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError('wire timestamp outside UTC representable range') from exc
+    if decision is not None and result > decision:
+        raise ValueError('future observed input rejected')
+    return result
+
+def sources(value):
+    fields(value, ENGINE_SOURCES)
+    if value != ENGINE_SOURCES:
+        raise ValueError('foreign research/journal source identity')
+
+def evidence_wire(value, decision):
+    names = ('snapshot_id', 'source_version', 'instrument', 'currency', 'generation', 'calendar_version', 'adjustment', 'dividend_policy')
+    fields(value, names + ('verified', 'sessions', 'bars'))
+    sessions = []
+    for s in rows(value['sessions'], 256):
+        fields(s, ('key', 'opens', 'closes', 'decision_at'))
+        sessions.append(research.Session(text(s['key']), *(stamp(s[k], decision) for k in ('opens', 'closes', 'decision_at'))))
+    bars = []
+    for b in rows(value['bars'], 256):
+        fields(b, ('session', 'open', 'high', 'low', 'close', 'available_at', 'captured_at', 'final', 'halted', 'executable_quantity', 'liquidity_available_at', 'original_id'))
+        bars.append(research.Bar(text(b['session']), *(money(b[k]) for k in ('open', 'high', 'low', 'close')),
+            stamp(b['available_at'], decision), stamp(b['captured_at'], decision), boolean(b['final']), boolean(b['halted']),
+            integer(b['executable_quantity'], 1000000000, nullable=True), stamp(b['liquidity_available_at'], decision, nullable=True), text(b['original_id'])))
+    return research.Evidence(*(text(value[k]) for k in names), boolean(value['verified']), tuple(sessions), tuple(bars))
+
+def strategy_wire(value):
+    fields(value, ('name', 'short', 'long', 'stop_fraction', 'target_fraction', 'max_holding_sessions'))
+    return research.Strategy(text(value['name']), integer(value['short'], 256, positive=True), integer(value['long'], 256, positive=True),
+        money(value['stop_fraction']), money(value['target_fraction']), integer(value['max_holding_sessions'], 256, positive=True))
+
+def controls_wire(value, decision, count):
+    fields(value, ('trial_count', 'run_id', 'cancel_at', 'deadline', 'clock_points', 'max_steps', 'start_index', 'end_index'))
+    controls = dict(trial_count=integer(value['trial_count'], 1000000, positive=True), run_id=text(value['run_id']),
+        cancel_at=integer(value['cancel_at'], count, nullable=True), deadline=stamp(value['deadline'], nullable=True),
+        clock_points=tuple(stamp(v, decision) for v in rows(value['clock_points'], count)), max_steps=integer(value['max_steps'], 256, positive=True),
+        start_index=integer(value['start_index'], count), end_index=integer(value['end_index'], count, positive=True))
+    if not controls['start_index'] < controls['end_index'] <= count:
+        raise ValueError('explicit bounded research range required')
+    if controls['deadline'] is None and controls['clock_points']:
+        raise ValueError('unused clock observations rejected')
+    if controls['deadline'] is not None and len(controls['clock_points']) != controls['end_index'] - controls['start_index']:
+        raise ValueError('complete per-step deadline clock observations required')
+    if any(a > b for a, b in zip(controls['clock_points'], controls['clock_points'][1:])):
+        raise ValueError('monotonic research clock required')
+    return controls
+
+def evaluation_wire(value, controls):
+    fields(value, ('split', 'trialPacket'))
+    s = fields(value['split'], ('development', 'tuning', 'evaluation', 'label_horizon'))
+    windows = []
+    for role in ('development', 'tuning', 'evaluation'):
+        w = fields(s[role], ('role', 'start', 'end'))
+        if w['role'] != role or type(w['role']) is not str:
+            raise ValueError('explicit evaluation role mismatch')
+        windows.append(evaluation.Window(role, integer(w['start'], 256), integer(w['end'], 256, positive=True)))
+    split = evaluation.Split(*windows, integer(s['label_horizon'], 256))
+    p = fields(value['trialPacket'], ('schema', 'trialId', 'trialCount', 'snapshotHash', 'strategyHash', 'role', 'range', 'split', 'costScenarios', 'populationStatus', 'performanceAccepted', 'regimeAnalysis', 'regimeReason', 'packetHash', 'costHash')).copy()
+    integer(p['trialCount'], 1000000, positive=True)
+    for k in ('snapshotHash', 'strategyHash', 'packetHash', 'costHash'):
+        if type(p[k]) is not str or not re.fullmatch('[a-f0-9]{64}', p[k]):
+            raise ValueError('exact lower-case engine digest required')
+    text(p['schema']); text(p['role']); text(p['populationStatus']); text(p['regimeReason']); text(p['trialId'])
+    if boolean(p['performanceAccepted']) or p['regimeAnalysis'] is not None:
+        raise ValueError('performance/regime acceptance forbidden')
+    interval = rows(p['range'], 2)
+    if len(interval) != 2 or any(type(n) is not int for n in interval):
+        raise ValueError('typed evaluation interval required')
+    p['costScenarios'] = tuple(text(v) for v in rows(p['costScenarios'], 16))
+    packet_split = fields(p['split'], ('folds', 'independentPerformanceAccepted'))
+    if boolean(packet_split['independentPerformanceAccepted']):
+        raise ValueError('independent performance cannot be asserted')
+    folds = rows(packet_split['folds'], 1)
+    if len(folds) != 1:
+        raise ValueError('one explicit evaluation split required')
+    fold = fields(folds[0], ('development', 'tuning', 'evaluation', 'labelHorizon'))
+    integer(fold['labelHorizon'], 256)
+    for role in ('development', 'tuning', 'evaluation'):
+        window = fields(fold[role], ('role', 'start', 'end'))
+        if type(window['role']) is not str or window['role'] != role:
+            raise ValueError('nested packet role mismatch')
+        integer(window['start'], 256); integer(window['end'], 256, positive=True)
+    expected = (split.evaluation.start, split.evaluation.end)
+    if (controls['start_index'], controls['end_index']) != expected or tuple(interval) != expected or p['trialId'] != controls['run_id'] or p['trialCount'] != controls['trial_count']:
+        raise ValueError('evaluation controls cannot override packet identity')
+    return split, p
+
+def research_snapshot(snapshot, decision, decode_costs):
+    fields(snapshot, ('metadata', 'engineSources', 'evidence', 'strategy', 'costs', 'initialCash', 'limits', 'controls', 'evaluation'))
+    sources(snapshot['engineSources'])
+    evidence = evidence_wire(snapshot['evidence'], decision)
+    strategy = strategy_wire(snapshot['strategy'])
+    costs = decode_costs(snapshot['costs'])
+    cash = money(snapshot['initialCash'], nullable=True)
+    limits = fields(snapshot['limits'], ('riskBudget', 'positionBudget', 'sectorBudget', 'liquidityQuantity'))
+    limits = {k: integer(v, 1000000000, nullable=True) if k == 'liquidityQuantity' else money(v, nullable=True) for k, v in limits.items()}
+    controls = controls_wire(snapshot['controls'], decision, len(evidence.bars))
+    evaluation_input = None if snapshot['evaluation'] is None else evaluation_wire(snapshot['evaluation'], controls)
+    if costs is None or cash is None:
+        return dict(status='UNKNOWN', reason='EXPLICIT_RESEARCH_COST_OR_CASH_MISSING', value=None, executionAuthorized=False, evaluationAccepted=False)
+    if evaluation_input is None:
+        return research.run(evidence, strategy, costs, initial_cash=cash, limits=limits, **controls)
+    split, packet = evaluation_input
+    return evaluation.execute_trial(evidence, strategy, costs, split=split, packet=packet, initial_cash=cash, limits=limits,
+        **{k: controls[k] for k in ('cancel_at', 'deadline', 'clock_points', 'max_steps')})
+
+def revision_wire(value, decision, budget):
+    fields(value, ('journal_id', 'revision', 'source_version', 'idempotency_key', 'at', 'previous_hash', 'plan', 'fills', 'quantity_changes', 'stop_changes', 'self_description', 'rules'))
+    lists = {key: rows(value[key], 128) for key in ('fills', 'quantity_changes', 'stop_changes')}
+    required = sum(len(items) for items in lists.values())
+    if budget[0] + required > 2048:
+        raise ValueError('aggregate journal rows bounded at 2048')
+    budget[0] += required
+    at = stamp(value['at'], decision)
+    previous = value['previous_hash']
+    if previous is not None and (type(previous) is not str or not re.fullmatch('[a-f0-9]{64}', previous)):
+        raise ValueError('nullable exact previous revision digest required')
+    plan = value['plan']
+    if plan is not None:
+        fields(plan, ('plan_id', 'created_at', 'strategy_version', 'snapshot_hash', 'quantity', 'stop', 'initial_risk'))
+        plan = journal.Plan(text(plan['plan_id']), stamp(plan['created_at'], at), text(plan['strategy_version']), plan['snapshot_hash'],
+            integer(plan['quantity'], 1000000000, nullable=True), money(plan['stop'], nullable=True), money(plan['initial_risk'], nullable=True))
+    fills = []
+    for f in lists['fills']:
+        fields(f, ('fill_id', 'kind', 'side', 'at', 'quantity', 'price', 'fee'))
+        fills.append(journal.Fill(text(f['fill_id']), text(f['kind']), text(f['side']), stamp(f['at'], at), integer(f['quantity'], 1000000000, positive=True), money(f['price']), money(f['fee'], nullable=True)))
+    changes = []
+    for key in ('quantity_changes', 'stop_changes'):
+        decoded = []
+        for c in lists[key]:
+            fields(c, ('at', 'value', 'reason'))
+            decoded.append((stamp(c['at'], at), money(c['value']) if key == 'stop_changes' else integer(c['value'], 1000000000), text(c['reason'])))
+        changes.append(tuple(decoded))
+    rules = value['rules']
+    if rules is not None:
+        fields(rules, ('version', 'require_pretrade_plan', 'forbid_stop_widening', 'maximum_quantity'))
+        rules = journal.Rules(text(rules['version']), boolean(rules['require_pretrade_plan'], nullable=True), boolean(rules['forbid_stop_widening'], nullable=True), integer(rules['maximum_quantity'], 1000000000, nullable=True))
+    note = value['self_description']
+    if note is not None:
+        note = text(note)
+    return journal.Revision(text(value['journal_id']), integer(value['revision'], 1000000, positive=True), text(value['source_version']), text(value['idempotency_key']), at, previous, plan, tuple(fills), *changes, note, rules)
+
+def journal_snapshot(snapshot, decision):
+    fields(snapshot, ('metadata', 'engineSources', 'history', 'proposedRevision'))
+    sources(snapshot['engineSources'])
+    budget = [0]
+    history = tuple(revision_wire(r, decision, budget) for r in rows(snapshot['history'], 128))
+    journal.validate_history(history)
+    proposed = snapshot['proposedRevision']
+    result = history if proposed is None else journal.append_revision(history, revision_wire(proposed, decision, budget))
+    return dict(status='ANALYSIS_ONLY' if proposed is None else 'IMMUTABLE_APPEND_PROPOSAL_NOT_SAVED',
+        revisions=[dict(payload=journal.payload(r), digest=journal.digest(r)) for r in result],
+        replay=proposed is not None and len(result) == len(history), observations=journal.observations(result),
+        persistenceExecuted=False, actualFillAuthority='CALLER_ASSERTED_NOT_EXTERNALLY_VERIFIED', ordersAuthorized=False, automaticChangesAuthorized=False)

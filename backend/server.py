@@ -29,7 +29,7 @@ import requests
 import yfinance as yf
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -37,6 +37,11 @@ BACKEND_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+if __package__:
+    from .abc_daily_plan import abc_daily_plan as read_abc_daily_plan, router as abc_daily_plan_router
+else:
+    from abc_daily_plan import abc_daily_plan as read_abc_daily_plan, router as abc_daily_plan_router
 
 try:
     from alert_engine import build_watchlist_alert_report
@@ -3817,6 +3822,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Zen Stock Prophet Pro", version="1.2.0", lifespan=lifespan)
+app.include_router(abc_daily_plan_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_CORS_ORIGINS,
@@ -4396,9 +4402,24 @@ def ai_learn() -> dict[str, Any]:
 
 
 @app.get("/api/daytrade/plan")
-def get_daytrade_plan() -> dict[str, Any]:
+def get_daytrade_plan():
     from daytrade_engine import plan
-    return plan()
+
+    # No ABC configuration: preserve the existing simulator response during rollout.
+    if not os.getenv("ZEN_ABC_HANDOFF_FILE"):
+        return plan()
+    response = read_abc_daily_plan()
+    if response.status_code != 200:
+        # Never mask missing or broken configured ABC input with a simulator plan.
+        return response
+    published = json.loads(response.body)
+    projection = published.pop("plan")
+    abc_plan = projection["plan"]
+    return JSONResponse(
+        {**plan(), "plan": abc_plan,
+         "abc": {**published, **{key: value for key, value in projection.items() if key != "plan"}}},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _ranking_aligned_daytrade_signal_payload(kind: str = "surge") -> dict[str, Any]:

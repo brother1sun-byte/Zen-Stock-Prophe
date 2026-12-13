@@ -1,0 +1,297 @@
+"""Immutable append proposals and exploratory facts; no SQLite or normal store access."""
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+import hashlib
+from .research_engine import text, time, canonical, encode, integer, fixed_calculation
+from .cost_model import amount
+
+SCHEMA = 'zen.journal-revision/2-draft'
+
+
+@dataclass(frozen=True)
+class Rules:
+    version: str
+    require_pretrade_plan: bool | None
+    forbid_stop_widening: bool | None
+    maximum_quantity: int | None
+
+    def __post_init__(self):
+        text(self.version)
+        for key in ('require_pretrade_plan', 'forbid_stop_widening'):
+            if type(getattr(self, key)) not in (bool, type(None)): raise ValueError('explicit rule bool or UNKNOWN required')
+        if self.maximum_quantity is not None: integer(self.maximum_quantity)
+
+
+@dataclass(frozen=True)
+class Plan:
+    plan_id: str
+    created_at: datetime
+    strategy_version: str
+    snapshot_hash: str
+    quantity: int | None
+    stop: Decimal | None
+    initial_risk: Decimal | None
+
+    def __post_init__(self):
+        text(self.plan_id); text(self.strategy_version); time(self.created_at)
+        if type(self.snapshot_hash) is not str or len(self.snapshot_hash) != 64 or any(c not in '0123456789abcdef' for c in self.snapshot_hash):
+            raise ValueError('snapshot hash required')
+        if self.quantity is not None: integer(self.quantity)
+        for key in ('stop', 'initial_risk'):
+            if getattr(self, key) is not None: object.__setattr__(self, key, amount(getattr(self, key), positive=True))
+
+
+@dataclass(frozen=True)
+class Fill:
+    fill_id: str
+    kind: str
+    side: str
+    at: datetime
+    quantity: int
+    price: Decimal
+    fee: Decimal | None
+
+    def __post_init__(self):
+        text(self.fill_id); time(self.at); integer(self.quantity, positive=True)
+        if self.kind not in ('ACTUAL_RECORDED', 'RESEARCH_FILL') or self.side not in ('buy', 'sell'):
+            raise ValueError('explicit actual/research and side required')
+        object.__setattr__(self, 'price', amount(self.price, positive=True))
+        if self.fee is not None: object.__setattr__(self, 'fee', amount(self.fee))
+
+
+@dataclass(frozen=True)
+class Revision:
+    journal_id: str
+    revision: int
+    source_version: str
+    idempotency_key: str
+    at: datetime
+    previous_hash: str | None
+    plan: Plan | None
+    fills: tuple
+    quantity_changes: tuple
+    stop_changes: tuple
+    self_description: str | None
+    rules: Rules | None = None
+
+    def __post_init__(self):
+        for k in ('journal_id', 'source_version', 'idempotency_key'): text(getattr(self, k))
+        time(self.at); integer(self.revision, positive=True)
+        if self.rules is not None and type(self.rules) is not Rules: raise ValueError('typed explicit rules required')
+        if self.plan is not None and type(self.plan) is not Plan: raise ValueError('typed plan required')
+        if type(self.fills) is not tuple or any(type(f) is not Fill for f in self.fills): raise ValueError('immutable fills required')
+        if len({f.fill_id for f in self.fills}) != len(self.fills) or any(f.at > self.at for f in self.fills):
+            raise ValueError('duplicate or future fill')
+        if self.plan is not None and self.plan.created_at > self.at: raise ValueError('future plan')
+        for changes, is_stop in ((self.quantity_changes, False), (self.stop_changes, True)):
+            if type(changes) is not tuple: raise ValueError('immutable changes required')
+            for change in changes:
+                if type(change) is not tuple or len(change) != 3: raise ValueError('change=(time,value,reason) required')
+                when, value, why = change; time(when); text(why)
+                if when > self.at or (self.plan is not None and when < self.plan.created_at): raise ValueError('change chronology')
+                amount(value, positive=True) if is_stop else integer(value)
+            if any(a[0] > b[0] for a, b in zip(changes, changes[1:])): raise ValueError('changes must be ordered')
+        if self.self_description is not None: text(self.self_description)
+
+
+def payload(row):
+    if type(row) is not Revision: raise ValueError('typed revision required')
+    return encode({'schema': SCHEMA, **vars(row), 'plan': vars(row.plan) if row.plan else None,
+                   'rules': vars(row.rules) if row.rules else None,
+                   'fills': [vars(f) for f in row.fills]})
+
+
+def digest(row):
+    return hashlib.sha256(canonical(payload(row)).encode()).hexdigest()
+
+
+def _append_unchecked(history, row):
+    """Pure copy-on-write proposal. Concurrency/atomic storage is NOT implemented."""
+    if type(history) is not tuple or any(type(r) is not Revision for r in history) or type(row) is not Revision:
+        raise ValueError('immutable typed history required')
+    for old in history:
+        if old.idempotency_key == row.idempotency_key:
+            if digest(old) != digest(row): raise ValueError('idempotency conflict')
+            return history
+    same = [r for r in history if r.journal_id == row.journal_id]
+    previous = same[-1] if same else None
+    if row.revision != (previous.revision + 1 if previous else 1): raise ValueError('revision sequence')
+    if row.previous_hash != (digest(previous) if previous else None): raise ValueError('previous hash mismatch')
+    if previous and (row.at < previous.at or row.source_version != previous.source_version):
+        raise ValueError('source version or chronology changed; explicit migration not supported')
+    if previous:
+        old_fills = {f.fill_id: f for f in previous.fills}; new_fills = {f.fill_id: f for f in row.fills}
+        if any(new_fills.get(k) != f for k, f in old_fills.items()): raise ValueError('append cannot delete or rewrite prior fill')
+        if previous.plan is not None and row.plan != previous.plan: raise ValueError('initial plan immutable; record changes separately')
+        if row.rules != previous.rules: raise ValueError('rule version immutable within journal chain')
+        if row.quantity_changes[:len(previous.quantity_changes)] != previous.quantity_changes or row.stop_changes[:len(previous.stop_changes)] != previous.stop_changes:
+            raise ValueError('append cannot rewrite prior change')
+    return history + (row,)
+
+
+def validate_history(history):
+    if type(history) is not tuple: raise ValueError('immutable history required')
+    rebuilt = ()
+    for old in history:
+        if type(old) is not Revision: raise ValueError('typed history required')
+        new = _append_unchecked(rebuilt, old)
+        if len(new) == len(rebuilt): raise ValueError('duplicate revision in history')
+        rebuilt = new
+    return rebuilt
+
+
+def append_revision(history, row):
+    validate_history(history)
+    return _append_unchecked(history, row)
+
+
+@fixed_calculation
+def realized_outcome(row):
+    """FIFO recorded actual fills only; unknown fee/oversell never fabricated.
+
+    Partial entry fees allocated by exact share ratio. All filled quantity is
+    recorded, not inferred from quantity-change notes. Research fills excluded.
+    """
+    actual = sorted((f for f in row.fills if f.kind == 'ACTUAL_RECORDED'), key=lambda f: (f.at, f.fill_id))
+    if not actual: return {'state': 'UNKNOWN', 'pnl': None, 'reason': 'NO_RECORDED_ACTUAL_FILLS'}
+    if any(f.fee is None for f in actual): return {'state': 'UNKNOWN', 'pnl': None, 'reason': 'RECORDED_COST_MISSING'}
+    lots = []; realized = Decimal(0); sold = 0
+    for f in actual:
+        if f.side == 'buy':
+            lots.append([f.quantity, f.price + f.fee / f.quantity])
+        else:
+            remaining = f.quantity; basis = Decimal(0)
+            while remaining and lots:
+                q = min(remaining, lots[0][0]); basis += q * lots[0][1]
+                remaining -= q; lots[0][0] -= q
+                if not lots[0][0]: lots.pop(0)
+            if remaining: return {'state': 'UNKNOWN', 'pnl': None, 'reason': 'SELL_EXCEEDS_RECORDED_POSITION'}
+            realized += f.price * f.quantity - f.fee - basis; sold += f.quantity
+    return encode({'state': 'RECORDED_PARTIAL' if lots else 'RECORDED_CLOSED', 'pnl': realized if sold else None,
+                   'reason': None if sold else 'NO_RECORDED_EXIT', 'openQuantity': sum(l[0] for l in lots),
+                   'r': realized / row.plan.initial_risk if sold and row.plan and row.plan.initial_risk else None,
+                   'rReason': None if sold and row.plan and row.plan.initial_risk else 'INITIAL_RISK_OR_EXIT_UNKNOWN',
+                   'outcome': 'LOSS' if sold and realized < 0 else 'WIN' if sold and realized > 0 else 'BREAKEVEN' if sold else 'UNKNOWN'})
+
+
+def rule_facts(row):
+    rules = row.rules
+    actual = sorted((f for f in row.fills if f.kind == 'ACTUAL_RECORDED'), key=lambda f: (f.at, f.fill_id))
+    if rules is None: return {'state': 'UNKNOWN', 'findings': [], 'reason': 'EXPLICIT_RULES_MISSING'}
+    findings = []; unknown = []
+    actual_buys = [f for f in actual if f.side == 'buy']
+    if not actual_buys: unknown.append('NO_OBSERVED_ACTUAL_ENTRY_ACTIVITY')
+    observed = {'MISSING_PRETRADE_PLAN': bool(actual_buys),
+                'RECORDED_STOP_WIDENING': bool(actual_buys and row.plan and row.plan.stop is not None),
+                'RECORDED_QUANTITY_ABOVE_EXPLICIT_RULE': bool(actual_buys)}
+    if rules.require_pretrade_plan is True:
+        if actual and (row.plan is None or any(row.plan.created_at >= f.at for f in actual)):
+            findings.append('MISSING_PRETRADE_PLAN')
+    elif rules.require_pretrade_plan is None: unknown.append('PLAN_RULE_UNKNOWN')
+    if rules.forbid_stop_widening is True:
+        if row.plan is None or row.plan.stop is None: unknown.append('INITIAL_STOP_UNKNOWN')
+        else:
+            previous = row.plan.stop
+            for _, value, _ in row.stop_changes:
+                current = amount(value, positive=True)
+                if current < previous: findings.append('RECORDED_STOP_WIDENING')
+                previous = current
+    elif rules.forbid_stop_widening is None: unknown.append('STOP_RULE_UNKNOWN')
+    if rules.maximum_quantity is None: unknown.append('QUANTITY_RULE_UNKNOWN')
+    else:
+        position = 0
+        for f in actual:
+            position += f.quantity if f.side == 'buy' else -f.quantity
+            if position < 0: unknown.append('INCOMPLETE_POSITION_HISTORY')
+            if position > rules.maximum_quantity: findings.append('RECORDED_QUANTITY_ABOVE_EXPLICIT_RULE')
+    return {'state': 'RECORDED_VIOLATION' if findings else 'UNKNOWN' if unknown else 'NO_RECORDED_VIOLATION',
+            'observedRules': observed, 'ruleVersion': rules.version, 'findings': sorted(set(findings)), 'unknown': sorted(set(unknown)),
+            'scope': 'supplied structured records only; missing behavior not exonerated'}
+
+
+
+@fixed_calculation
+def outcome_summary(rows):
+    """Recorded closed outcomes only; partial/unknown observations disclosed."""
+    outcomes = [realized_outcome(r) for r in rows]
+    closed = [o for o in outcomes if o['state'] == 'RECORDED_CLOSED']
+    pnls = [Decimal(o['pnl']) for o in closed if o['pnl'] is not None]
+    rs = [Decimal(o['r']) for o in closed if o.get('r') is not None]
+    wins = [v for v in pnls if v > 0]; losses = [v for v in pnls if v < 0]
+    return encode({'closedRecordedTrades': len(pnls),
+        'partialRecordedTrades': sum(o['state'] == 'RECORDED_PARTIAL' for o in outcomes),
+        'unknownOutcomes': sum(o['state'] == 'UNKNOWN' for o in outcomes),
+        'netRealizedPnl': sum(pnls, Decimal(0)) if pnls else None,
+        'meanR': sum(rs, Decimal(0)) / len(rs) if rs else None,
+        'rSampleCount': len(rs), 'winRate': Decimal(len(wins)) / len(pnls) if pnls else None,
+        'profitFactor': sum(wins, Decimal(0)) / -sum(losses, Decimal(0)) if losses else None,
+        'nullStatsReason': 'NO_CLOSED_TRADES_OR_NO_LOSS_OR_RISK' if not pnls or not losses or not rs else None,
+        'scope': 'supplied actual records only; partial outcomes excluded from closed statistics'})
+
+def observations(rows):
+    """Latest revisions only; research fills excluded from actual behavior facts."""
+    if type(rows) is not tuple or any(type(r) is not Revision for r in rows): raise ValueError('typed rows required')
+    validate_history(rows)
+    latest = {}
+    for row in rows:
+        if row.journal_id not in latest or row.revision > latest[row.journal_id].revision: latest[row.journal_id] = row
+    ordered = sorted(latest.values(), key=lambda r: (r.at, r.journal_id))
+    def summarize(group):
+        missing_plan = unknown_fee = excess = wider = 0
+        ids = []
+        for row in group:
+            actual = [f for f in row.fills if f.kind == 'ACTUAL_RECORDED']
+            missing_plan += bool(actual and (row.plan is None or any(row.plan.created_at >= f.at for f in actual)))
+            unknown_fee += sum(f.fee is None for f in actual)
+            if row.plan and row.plan.quantity is not None:
+                # Net recorded position path, not sum of repeated round trips.
+                holding = 0
+                for f in sorted(actual, key=lambda f: (f.at, f.fill_id)):
+                    holding += f.quantity if f.side == 'buy' else -f.quantity
+                    if holding > row.plan.quantity: excess += 1; ids.append(row.journal_id)
+            if row.plan and row.plan.stop is not None:
+                wider += sum(amount(c[1], positive=True) < row.plan.stop for c in row.stop_changes)
+        return {'entries': len(group), 'missingPreTradePlan': missing_plan, 'unknownRecordedFees': unknown_fee,
+                'recordedQuantityAboveInitialPlan': excess, 'recordedStopBelowInitialPlan': wider,
+                'evidenceIds': sorted(set(ids)), 'ruleViolation': None, 'psychologicalCause': None,
+                'reason': 'RECORDED_FACTS_ONLY_NO_CAUSAL_OR_RULE_ASSERTION'}
+    suggestions = []
+    categories = (('MISSING_PRETRADE_PLAN', '次の実約定前に事前計画の日時と根拠を記録する'),
+                  ('RECORDED_STOP_WIDENING', '次の計画で撤退変更の理由と明示ルールを確認する'),
+                  ('RECORDED_QUANTITY_ABOVE_EXPLICIT_RULE', '次の計画で実数量を明示上限と照合する'))
+    facts = {row.journal_id: rule_facts(row) for row in ordered}
+    # Version separation is explicit: another version's successful records are
+    # never counterexamples for this version's violation. No rule mutation.
+    versions = sorted({r.rules.version for r in ordered if r.rules is not None})
+    for category, action in categories:
+        for version in versions:
+            group = [r for r in ordered if r.rules is not None and r.rules.version == version]
+            evidence = [r.journal_id for r in group if category in facts[r.journal_id]['findings']]
+            if evidence:
+                counter = [r.journal_id for r in group if facts[r.journal_id]['state'] == 'NO_RECORDED_VIOLATION'
+                           and facts[r.journal_id].get('observedRules', {}).get(category) is True]
+                suggestions.append({'action': action, 'ruleVersion': version,
+                                    'evidenceIds': evidence, 'count': len(evidence),
+                                    'counterexampleIds': counter, 'applicability': 'same explicit rule version only',
+                                    'ruleRegistrationStatus': 'CALLER_SUPPLIED_VERSION_NOT_EXTERNALLY_VERIFIED',
+                                    'nextVerification': 'check prospective recorded plans/fills under unchanged rule',
+                                    'adoptionRequiresConfirmation': True})
+    return {'schema': 'zen.journal-observations/2-draft', 'allHistory': summarize(ordered),
+            'recent20': summarize(ordered[-20:]), 'byStrategy': {s: summarize([r for r in ordered if r.plan and r.plan.strategy_version == s])
+               for s in sorted({r.plan.strategy_version for r in ordered if r.plan})},
+            'allHistoryOutcomes': outcome_summary(ordered), 'recent20Outcomes': outcome_summary(ordered[-20:]),
+            'byStrategyOutcomes': {s: outcome_summary([r for r in ordered if r.plan and r.plan.strategy_version == s])
+                for s in sorted({r.plan.strategy_version for r in ordered if r.plan})},
+            'ruleFacts': facts, 'recordedOutcomes': {r.journal_id: realized_outcome(r) for r in ordered},
+            'psychologyNotes': [{'journalId': r.journal_id, 'userNote': r.self_description,
+                                 'state': 'SELF_REPORTED_NOT_CAUSAL_DIAGNOSIS'} for r in ordered if r.self_description],
+            'suggestions': suggestions[:3], 'missedOpportunities': None, 'missedReason': 'NO_BOUND_PRE_RECORDED_CANDIDATE_LEDGER',
+            'automaticChangesAuthorized': False}
+
+
+def legacy_record(record_id, note, source_version):
+    text(record_id); text(note); text(source_version)
+    return {'schema': SCHEMA, 'legacyId': record_id, 'sourceVersion': source_version, 'note': note,
+            'plan': None, 'fills': None, 'quantity': None, 'fees': None,
+            'state': 'UNKNOWN', 'reason': 'LEGACY_UNSTRUCTURED_NO_INFERRED_FILL'}
