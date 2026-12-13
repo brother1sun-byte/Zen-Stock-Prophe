@@ -1,6 +1,7 @@
 """Read one server-configured ABC6 handoff and return its public R6 projection."""
 import base64
 import hashlib
+import io
 import json
 import os
 import stat
@@ -22,6 +23,11 @@ MANIFEST_SHA = "FE64CE9469E54F87F52F90A13982A7FBB5C213F429ED0B53401B8E6A9C0C6CB3
 PORTABILITY_SHA = "79429BFF0ECDFE60B8265438BAFA37F0245CCF6C47BBC0423E819AB91310DD82"
 PORTABILITY_FILES = frozenset(("package-news_input_capture.py.bytes", "package-tdnet_index_data.py.bytes", "managed_data_entry.py"))
 HANDOFF_LIMIT = 32 * 1024 * 1024
+HANDOFF_CHUNK = 64 * 1024  # A multiple of four (base64 quantum).
+SECTION_LIMIT = 64 * 1024
+HANDOFF_PREFIX = b'{"schema":"ZEN_ABC6_HANDOFF_V1","generation":"'
+HANDOFF_REQUEST = b'","request":'
+HANDOFF_OBJECTS = b',"retainedBase64":{'
 PRODUCED = ("portfolio", "journal", "research")
 ROLES = {*PRODUCED, "candidate", "px06", "news"}
 _runtime = None
@@ -99,17 +105,151 @@ def _unique(pairs):
     return result
 
 
-def _compose(raw, compose, generation):
-    packet = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    if (set(packet) != {"schema", "generation", "request", "retainedBase64"}
-            or packet["schema"] != "ZEN_ABC6_HANDOFF_V1" or packet["generation"] != generation):
-        raise ValueError("handoff schema")
-    request, encoded = packet["request"], packet["retainedBase64"]
-    if type(encoded) is not dict:
-        raise ValueError("retained mapping required")
-    retained = {key: base64.b64decode(value, validate=True) for key, value in encoded.items()}
-    request_raw = json.dumps(request, separators=(",", ":"), allow_nan=False).encode()
-    return _compose_native(request_raw, request, retained, compose)
+def _handoff_digest(stream):
+    digest, total = hashlib.sha256(), 0
+    while block := stream.read(HANDOFF_CHUNK):
+        total += len(block)
+        if total > HANDOFF_LIMIT:
+            raise ValueError("handoff exceeds bound")
+        digest.update(block)
+    return digest.hexdigest()
+
+
+class _HandoffReader:
+    """Read the V1 protocol emitted by _publish, without a full JSON copy."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+        self.total = 0
+
+    def read(self, n):
+        raw = self.stream.read(n)
+        self.total += len(raw)
+        if self.total > HANDOFF_LIMIT:
+            raise ValueError("handoff exceeds bound")
+        self.digest.update(raw)
+        return raw
+
+    def expect(self, expected):
+        if self.read(len(expected)) != expected:
+            raise ValueError("handoff framing")
+
+    def next_nonspace(self):
+        while True:
+            c = self.read(1)
+            if c not in (b" ", b"\n", b"\r", b"\t"):
+                return c
+
+    def request(self):
+        first = self.next_nonspace()
+        if first != b"{":
+            raise ValueError("R6 request object required")
+        raw, depth, quoted, escaped = bytearray(first), 1, False, False
+        while depth:
+            c = self.read(1)
+            if not c or len(raw) >= SECTION_LIMIT:
+                raise ValueError("R6 request exceeds bound or was truncated")
+            raw.extend(c)
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif c == b"\\":
+                    escaped = True
+                elif c == b'"':
+                    quoted = False
+            elif c == b'"':
+                quoted = True
+            elif c in (b"{", b"["):
+                depth += 1
+            elif c in (b"}", b"]"):
+                depth -= 1
+        return bytes(raw)
+
+    def key(self, first):
+        if first != b'"':
+            raise ValueError("retained key required")
+        raw, escaped = bytearray(first), False
+        while True:
+            c = self.read(1)
+            if not c or len(raw) >= SECTION_LIMIT:
+                raise ValueError("retained key exceeds bound or was truncated")
+            raw.extend(c)
+            if escaped:
+                escaped = False
+            elif c == b"\\":
+                escaped = True
+            elif c == b'"':
+                return json.loads(raw)
+
+    def object_bytes(self, size):
+        self.expect(b':"')
+        remaining = 4 * ((size + 2) // 3)
+        with io.BytesIO() as decoded:
+            while remaining:
+                n = min(remaining, HANDOFF_CHUNK)
+                raw = self.read(n)
+                if len(raw) != n or (remaining > n and b"=" in raw):
+                    raise ValueError("invalid retained base64")
+                decoded.write(base64.b64decode(raw, validate=True))
+                remaining -= n
+            self.expect(b'"')
+            if decoded.tell() != size:
+                raise ValueError("retained data size differs")
+            return decoded.getvalue()
+
+
+def _read_handoff(target, publication):
+    if not stat.S_ISREG(target.stat().st_mode):
+        raise ValueError("ordinary file required")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(target, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or opened.st_size > HANDOFF_LIMIT:
+            raise ValueError("bounded ordinary file required")
+        expected = publication["sha256"]
+        if _handoff_digest(stream) != expected:
+            raise PublicationUnavailable("publication_mismatch")
+        stream.seek(0)
+        reader = _HandoffReader(stream)
+        reader.expect(HANDOFF_PREFIX + publication["generation"].encode("ascii") + HANDOFF_REQUEST)
+        request_raw = reader.request()
+        request = json.loads(request_raw, object_pairs_hook=_unique)
+        if reader.next_nonspace() != b",":
+            raise ValueError("handoff framing")
+        reader.expect(HANDOFF_OBJECTS[1:])
+        desc = request["artifacts"]
+        if not isinstance(desc, list):
+            raise ValueError("retained descriptor list required")
+        sizes = {}
+        projected = 0
+        for d in desc:
+            k, n = d["id"], d["bytes"]
+            if not isinstance(k, str) or k in sizes or type(n) is not int or n < 0:
+                raise ValueError("invalid retained descriptor")
+            projected += 4 * ((n + 2) // 3)
+            if projected > HANDOFF_LIMIT:
+                raise ValueError("retained data exceeds bound")
+            sizes[k] = n
+        retained = {}
+        first = reader.read(1)
+        if first != b"}":
+            while True:
+                key = reader.key(first)
+                if key not in sizes or key in retained:
+                    raise ValueError("invalid or duplicate retained key")
+                retained[key] = reader.object_bytes(sizes[key])
+                sep = reader.read(1)
+                if sep == b"}":
+                    break
+                if sep != b",":
+                    raise ValueError("retained framing")
+                first = reader.read(1)
+        reader.expect(b"}")
+        if reader.read(1) or reader.total != opened.st_size or reader.digest.hexdigest() != expected:
+            raise PublicationUnavailable("publication_mismatch")
+        if retained.keys() != sizes.keys():
+            raise MissingInput("retained_original_missing")
+        return request_raw, request, retained
 
 
 def _compose_native(request_raw, request, retained, compose):
@@ -245,8 +385,8 @@ def _publish(request_raw, retained_artifacts, target, state):
     if type(retained_artifacts) is not dict:
         raise ValueError("native retained mapping required")
     originals = dict(retained_artifacts)
-    prefix = (b'{"schema":"ZEN_ABC6_HANDOFF_V1","generation":"' + state["generation"].encode("ascii")
-              + b'","request":' + request_raw + b',"retainedBase64":{')
+    prefix = (HANDOFF_PREFIX + state["generation"].encode("ascii")
+              + HANDOFF_REQUEST + request_raw + HANDOFF_OBJECTS)
     size = len(prefix) + 2
     for index, (key, raw) in enumerate(originals.items()):
         if type(key) is not str or type(raw) is not bytes:
@@ -373,13 +513,12 @@ def abc_daily_plan():
         body["reason"] = "handoff_unavailable"
         target = _local_target(location)
         publication = _publication(target)
-        raw = _read_file(target, HANDOFF_LIMIT)
-        if hashlib.sha256(raw).hexdigest() != publication["sha256"]:
-            raise PublicationUnavailable("publication_mismatch")
+        body["reason"] = "handoff_invalid"
+        request_raw, request, retained = _read_handoff(target, publication)
         body["reason"] = "runtime_unavailable"
         compose = _load_runtime()
         body["reason"] = "handoff_invalid"
-        as_of, projection = _compose(raw, compose, publication["generation"])
+        as_of, projection = _compose_native(request_raw, request, retained, compose)
         if _publication(target) != publication:
             raise PublicationUnavailable("publication_mismatch")
         status, body = 200, {"status": "available", "asOf": as_of, "plan": projection,

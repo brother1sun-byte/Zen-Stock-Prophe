@@ -107,9 +107,19 @@ def build_candidate(base_bytes, overlay_bytes):
         require(raw.count(old)==1, 'Unexpected transform anchor: '+n)
         code[n]=raw.replace(old,new).encode('utf-8')
     guard='fixed_guard.py'; entry='managed_data_entry.py'; cal='package-market_calendar.py.bytes'
-    overlay_pins={'package-news_input_capture.py.bytes':'047e7cd7e39da7e133ea9e1acf6758691e44e3a3ad09b34d4099631f34bd8278','package-tdnet_index_data.py.bytes':'79617c65aeba9f308b1008ce3369ee0f73f329185def718b9b439d8a14d791e8','test_news_connections_fixed.py':'1bdc5ef3249be10061da0499f4f44188d256bdafe1c4e6aae8a7bc81876a9d22'}
+    overlay_pins={'package-news_input_capture.py.bytes':'047e7cd7e39da7e133ea9e1acf6758691e44e3a3ad09b34d4099631f34bd8278','package-tdnet_index_data.py.bytes':'79617c65aeba9f308b1008ce3369ee0f73f329185def718b9b439d8a14d791e8'}
     for n,sha in overlay_pins.items():
         code[n]=overlay_bytes[n]; require(H(code[n])==sha, 'Unexpected offline overlay: '+n)
+    # Keep the original R6 N12 oracle and payload; only normalize the
+    # exact duplicate-key diagnostic at the complete-news-list boundary.
+    replace("daily_plan_data.py.bytes",
+            "            values = _producer_json(verified[ref], fractional=True)\n            originals[ref] = values",
+            "            try:\n                values = _producer_json(verified[ref], fractional=True)\n"
+            "            except ValueError as error:\n                if str(error) == 'duplicate key':\n"
+            "                    raise ValueError('duplicate JSON key') from error\n"
+            "                raise\n            originals[ref] = values")
+    require(code["test_news_connections_fixed.py"] == original["test_news_connections_fixed.py"],
+            "original N12 oracle must remain unchanged")
     replace(guard,"    'test_news_connections_fixed.py',\n    'FIXED_MANIFEST.json',",
                   "    'test_news_connections_fixed.py',\n    'package-jpx_instrument.py.bytes',\n    'package-tdnet_index_data.py.bytes',\n    'package-news_input_capture.py.bytes',\n    'test_retained_news_inputs_fixed.py',\n    'FORMAL_CALENDAR_DATA.json',\n    'FIXED_MANIFEST.json',")
     replace(entry,'from pathlib import Path','from pathlib import Path\nfrom datetime import date')
@@ -180,8 +190,6 @@ def main():
         n: read_regular(root / "backend" / "abc_r6" / n, 65536)
         for n in ("package-news_input_capture.py.bytes", "package-tdnet_index_data.py.bytes")
     }
-    n = "test_news_connections_fixed.py"
-    overlay_bytes[n] = read_regular(root / "tests" / "abc_r6" / "overlay" / n, 65536)
     code, patch, delta = build_candidate(read_regular(args.original_zip, 1024 * 1024), overlay_bytes)
     output = args.private_output.resolve()
     require(root not in output.parents and output != root, "output must be outside the public checkout")
