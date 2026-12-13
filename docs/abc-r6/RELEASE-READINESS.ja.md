@@ -41,6 +41,15 @@
 3. **確認**：事前に許容する待ち時間を決め、DeploysのLive／完全SHAを確認。その後、時間を空けて公開 `/api/health` のHTTP 200、`status=ok`、期待version、`mode=manual_decision_support`、`liveOrdersEnabled=false` を照合し、公開トップを読取りで確認する。ヘルス応答だけで合格にしない。
 4. **復旧**：SHA不一致、健全性の失敗、時間超過時は継続しない。承認済みの直前の健全版へDashboard Rollbackし、旧SHAのLiveと同じヘルス・UIを確認する。コードのRollbackはデータを戻さない。手動の特定SHAデプロイとDashboard RollbackはAuto-Deployを無効化するため、復帰の要否は別判断。
 
+### 接続ブランチと稼働SHAの読み取り照合
+
+- 管理画面では対象サービスのURLと照合してから Settings の Repository / Branch を記録する。Deploys で「直近試行」と「現在Live」を分け、LiveのデプロイID・完全なコミットSHA・完了時刻を控える。失敗した最新試行のSHAを稼働版としない。
+- 既に承認された参照経路がある場合は、Render公式APIの GET /v1/services/{serviceId} で repo / branch を、GET /v1/services/{serviceId}/deploys で Live の deploy.id / deploy.commit.id を照合できる。GitHubで同じrepoの完全SHAを照合する。設定変更、キーの新規発行、デプロイフックの読み出し・実行は不要。
+- 公開 /api/health はサービスの応答と注文無効の確認に使う。応答に完全SHAがなければ、200、version、ヘッダー、リポジトリ内の render.yaml から接続ブランチや稼働SHAを推測しない。
+
+[Renderのサービス参照](https://api-docs.render.com/reference/retrieve-service) /
+[Renderのデプロイ一覧](https://api-docs.render.com/reference/list-deploys)
+
 [Renderの特定コミット指定](https://render.com/docs/deploys#deploying-a-specific-commit) /
 [Renderのロールバック](https://render.com/docs/rollbacks)
 

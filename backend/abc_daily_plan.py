@@ -21,8 +21,8 @@ router = APIRouter()
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "abc_r6"
 MANIFEST_SHA = "FE64CE9469E54F87F52F90A13982A7FBB5C213F429ED0B53401B8E6A9C0C6CB3"
-PORTABILITY_SHA = "79429BFF0ECDFE60B8265438BAFA37F0245CCF6C47BBC0423E819AB91310DD82"
-PORTABILITY_FILES = frozenset(("package-news_input_capture.py.bytes", "package-tdnet_index_data.py.bytes", "managed_data_entry.py"))
+PORTABILITY_SHA = "DAEB78501B2C68AF4DEE6C53023DE1790AC1CFEB958407E5060737920A26AB08"
+PORTABILITY_FILES = frozenset(("package-news_input_capture.py.bytes", "package-tdnet_index_data.py.bytes", "managed_data_entry.py", "daily_plan_data.py.bytes"))
 HANDOFF_LIMIT = 32 * 1024 * 1024
 HANDOFF_CHUNK = 64 * 1024  # A multiple of four (base64 quantum).
 SECTION_LIMIT = 64 * 1024
@@ -88,7 +88,10 @@ def _load_runtime():
             held = {}
             for name in [*manifest["packageModules"].values(), "managed_data_entry.py"]:
                 pin = effective_manifest["files"][name]
-                filename = name + ".bytes" if name == "managed_data_entry.py" else name
+                filename = {
+                    "managed_data_entry.py": "managed_data_entry.py.bytes",
+                    "daily_plan_data.py.bytes": "web-daily_plan_data.py.bytes",
+                }.get(name, name)
                 held[name] = _verified(ASSETS / filename, pin["bytes"], pin["sha256"])
             # Use only the original restricted package loader. The formal Windows
             # G0/G1 runner and its tests have a separate entry point.
@@ -530,6 +533,7 @@ def _abc_daily_plan():
         compose = _load_runtime()
         body["reason"] = "handoff_invalid"
         as_of, projection = _compose_native(request_raw, request, retained, compose)
+        del request_raw, request, retained
         if _publication(target) != publication:
             raise PublicationUnavailable("publication_mismatch")
         status, body = 200, {"status": "available", "asOf": as_of, "plan": projection,

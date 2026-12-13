@@ -2,6 +2,14 @@
   "baseManifestSHA256": "FE64CE9469E54F87F52F90A13982A7FBB5C213F429ED0B53401B8E6A9C0C6CB3",
   "calendarDataBinding": null,
   "runtimeOverlay": {
+    "daily_plan_data.py.bytes": {
+      "bytes": 84212,
+      "sha256": "ED8CD7FEF950628921C5A6CA6B171D6D28E53F115ACCE8CBBF0782D931F875BD"
+    },
+    "managed_data_entry.py": {
+      "bytes": 19783,
+      "sha256": "A01EE95A78B4D6AF716E365DC5D6672E794AE0DCD369622FEFBE2808C8135E8B"
+    },
     "package-news_input_capture.py.bytes": {
       "bytes": 17325,
       "sha256": "047E7CD7E39DA7E133EA9E1ACF6758691E44E3A3AD09B34D4099631F34BD8278"
@@ -9,10 +17,6 @@
     "package-tdnet_index_data.py.bytes": {
       "bytes": 6407,
       "sha256": "79617C65AEBA9F308B1008CE3369EE0F73F329185DEF718B9B439D8A14D791E8"
-    },
-    "managed_data_entry.py": {
-      "bytes": 19783,
-      "sha256": "A01EE95A78B4D6AF716E365DC5D6672E794AE0DCD369622FEFBE2808C8135E8B"
     }
   },
   "schema": "ZEN_ABC_R6_PORTABILITY_WEB_CANDIDATE_V1"
