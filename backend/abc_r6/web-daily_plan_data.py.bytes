@@ -565,7 +565,6 @@ def _producer_json(raw, *, fractional=False):
 _NEWS_LIST_START = re.compile(rb'[ \t\r\n]*\[')
 _NEWS_LIST_SPACE = re.compile(rb'[ \t\r\n]*')
 _NEWS_LIST_STRUCT = re.compile(rb'[{}\[\],"]')
-_NEWS_STRING_EDGE = re.compile(rb'["\\]')
 
 
 def _web_news_rows(raw, start, retain_extra=True):
@@ -577,11 +576,16 @@ def _web_news_rows(raw, start, retain_extra=True):
         offset, kind = token.start(), raw[token.start()]
         index = offset + 1
         if kind == 34:  # Skip string contents, not their validation.
-            while edge := _NEWS_STRING_EDGE.search(raw, index):
-                index = edge.end()
-                if raw[edge.start()] == 34:
+            while (end := raw.find(b'"', index)) >= 0:
+                # The quote is escaped only after an odd-length run of
+                # backslashes immediately preceding it. The actual element
+                # decode (not this boundary scan) validates all escapes.
+                slash = end
+                while slash > index and raw[slash - 1] == 92:
+                    slash -= 1
+                index = end + 1
+                if (end - slash) % 2 == 0:
                     break
-                index += 1
             else:
                 return None
         elif kind in (91, 123):  # [ or {
