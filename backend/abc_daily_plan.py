@@ -8,6 +8,7 @@ import stat
 import tempfile
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,11 @@ PRODUCED = ("portfolio", "journal", "research")
 ROLES = {*PRODUCED, "candidate", "px06", "news"}
 _runtime = None
 _lock = threading.Lock()
+# Use one reader thread per process so decoded buffers cannot overlap or
+# leave a separate large allocator arena attached to each HTTP pool thread.
+# Publishers run independently; every request still validates the current
+# publication, without retaining or caching raw input or a prior result.
+_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="abc-handoff")
 
 
 class MissingInput(ValueError):
@@ -499,6 +505,11 @@ def _publication(target):
 
 @router.get("/api/abc/daily-plan")
 def abc_daily_plan():
+    # Only the small response crosses back to the HTTP thread.
+    return _reader.submit(_abc_daily_plan).result()
+
+
+def _abc_daily_plan():
     candidate = None
     scope = os.getenv("ZEN_ABC_DATA_SCOPE", "PRODUCT")
     status, body = 503, {"status": "unavailable", "reason": "candidate_unavailable"}
