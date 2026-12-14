@@ -72,3 +72,8 @@ Python計測ピークは旧125,503,147 B、新25,242,745 B。プロセスRSSは�
 - For a decoded handoff of at least 8 MiB, discard its byte references and ask glibc to return already-free allocator pages before the serialized reader accepts the next request. On platforms without the allocator operation this is a no-op. No global allocator tuning, response caching, or Windows R6 changes. Full byte digests, publication generation/recheck, response freshness and order suppression are unchanged.
 - Same 32,352,542 B synthetic wire input, four simultaneous HTTP requests, two runs per tree: server RSS max during requests 102,244,352 → 100,990,976 B, and after responses through shutdown 102,338,560 → 90,591,232 B. Alternating same-host baseline/candidate/candidate/baseline: request max 102,330,368 → 101,654,528 B, after responses 102,412,288 → 90,591,232 B (see measured evidence for sampling). The strongest result is lower retained memory, not a meaningful shift of the request peak; this small sample also saw higher max latency.
 - The suite repeated three sizes, simultaneous 1/2/4 requests, two rounds: 42/42 normal HTTP responses, race/missing/oversized cases recovered, 22/22 normal ASGI shutdowns. This is Linux RSS on synthetic data and remains above 64 MiB; it does not clear formal Windows acceptance, formal-source publication or Render deployment gates.
+
+### Linux Web：デコード後・計画生成前の空きページ返却
+- 8 MiB以上の検証済み原本をデコードした直後、計画生成前にも、既存の任意のLinux/glibc解放処理を呼ぶ。保持中の原本は変更・破棄せず、使用済みで解放されたページだけを返却する。対応しない環境では何もしない。ハッシュ・世代の検証や公開判定、正式Windows入力は変更しない。
+- 同一Linuxホスト、合成32,352,542 B、同時4件、旧→新→新→旧で交互に計測した各版2回の最大値は、処理中RSS 97.48→89.20 MiB、応答後86.38→86.45 MiB。計16件HTTP 200、注文無効。応答時間の各版最大は840.0→783.5msだったが、小規模試験であり性能保証ではない。
+- 発行側を含む全工程の最大はこの計測では約133 MiBのまま。処理ピークの改善のみで、Linux全工程・正式Windows 64 MiB・製品受入の合格ではない。

@@ -558,6 +558,10 @@ def _abc_daily_plan():
         body["reason"] = "handoff_invalid"
         request_raw, request, retained = _read_handoff(target, publication)
         large_read = sum(map(len, retained.values())) >= 8 * 1024 * 1024
+        if large_read:
+            # Decode may release temporary pages while the exact originals
+            # remain live. Return only free pages before composition allocates.
+            _reclaim_after_large_read()
         body["reason"] = "runtime_unavailable"
         compose = _load_runtime()
         body["reason"] = "handoff_invalid"
