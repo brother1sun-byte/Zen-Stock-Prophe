@@ -1,0 +1,152 @@
+"""Pure extraction of the saved A TDnet index parser, NOT_RUN.
+Original algorithms retained; no requests/cache/flight/server import.
+Requested-date selection and material eligibility still use the existing
+calendar dependency. This is not a proof of a no-file-I/O DATA route.
+"""
+from __future__ import annotations
+import datetime as dt
+import re
+import urllib.parse
+from urllib.parse import urlsplit
+from html.parser import HTMLParser
+from typing import Any
+from .jpx_instrument import normalize_decision_ticker
+from .market_calendar import trading_day_status
+
+JST = dt.timezone(dt.timedelta(hours=9))
+HOST = "www.release.tdnet.info"
+BASE = f"https://{HOST}/inbs/"
+TDNET_BASE = BASE
+
+class _DisclosureParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[dict[str, Any]] = []
+        self._row: dict[str, Any] | None = None
+        self._cell: str | None = None
+        self._text: list[str] = []
+        self._cell_text: list[str] = []
+        self._anchor: dict[str, str] | None = None
+        self.next_pages: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "tr":
+            self._row = {"links": []}
+        elif tag == "td" and self._row is not None:
+            classes = set((attributes.get("class") or "").split())
+            self._cell = next((name for name in ("kjTime", "kjCode", "kjName", "kjTitle") if name in classes), None)
+            self._text = []
+            self._cell_text = []
+        elif tag == "a":
+            onclick = attributes.get("onclick") or ""
+            match = re.search(r"pagerLink\(['\"]([^'\"]+)['\"]\)", onclick)
+            if match:
+                self.next_pages.append(urllib.parse.urljoin(TDNET_BASE, match.group(1)))
+            if self._row is not None:
+                self._anchor = {"href": urllib.parse.urljoin(TDNET_BASE, attributes.get("href") or "")}
+                self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._row is not None:
+            self._text.append(data)
+            self._cell_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        text = " ".join("".join(self._text).split())
+        if tag == "a" and self._row is not None and self._anchor is not None:
+            self._row["links"].append({"href": self._anchor["href"], "text": text})
+            self._anchor = None
+        elif tag == "td" and self._row is not None:
+            if self._cell:
+                self._row[self._cell] = " ".join("".join(self._cell_text).split())
+            self._cell = None
+            self._text = []
+            self._cell_text = []
+        elif tag == "tr" and self._row is not None:
+            if self._row.get("kjCode") and self._row.get("kjTitle"):
+                self.rows.append(self._row)
+            self._row = None
+
+def _ticker(value):
+    raw = str(value or "").strip().upper()
+    if len(raw) == 5 and raw[-1].isdigit():
+        raw = raw[:-1]
+    try:
+        return normalize_decision_ticker(raw)
+    except ValueError:
+        return None
+
+def _url_ok(url):
+    try:
+        p = urlsplit(url)
+        return (p.scheme == "https" and p.hostname == HOST and p.port in (None, 443)
+                and not p.username and not p.password and not p.query and not p.fragment
+                and re.fullmatch(r"/inbs/[A-Za-z0-9_.-]+", p.path) is not None)
+    except ValueError:
+        return False
+
+def _dates(now, days, *, status_sink=None):
+    current = now.astimezone(JST).date() if now.tzinfo else now.date()
+    result = [current]
+    cursor = current - dt.timedelta(days=1)
+    while len(result) < max(1, min(2, int(days))) and (current - cursor).days < 14:
+        status = trading_day_status(cursor)
+        if status_sink is not None:
+            status_sink.append(status)
+        if status.get("isTradingDay"):
+            result.append(cursor)
+        cursor -= dt.timedelta(days=1)
+    return result
+
+# Exact grammar of the existing TDnet numeric date/time formats. Constructing
+# date/datetime validates ranges without a lazy _strptime import.
+_DATE_COMPACT = re.compile(r"(\d{4})(1[0-2]|0[1-9]|[1-9])(3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])")
+_PUBLISHED_TIME = {
+    sep: re.compile(
+        fr"(\d{{4}}){sep}(1[0-2]|0[1-9]|[1-9]){sep}"
+        r"(3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])\s+"
+        r"(2[0-3]|[0-1]\d|\d):([0-5]\d|\d)"
+    )
+    for sep in ("-", "/")
+}
+
+
+def _index_date(raw):
+    match = _DATE_COMPACT.fullmatch(raw)
+    if match is None:
+        raise ValueError("TDnet index date format")
+    return dt.date(*map(int, match.groups()))
+
+
+def parse_time(value, day):
+    text = str(value or "").strip()
+    for sep, raw in (("-", f"{day} {text}"), ("/", text)):
+        match = _PUBLISHED_TIME[sep].fullmatch(raw)
+        if match is None:
+            continue
+        try:
+            return dt.datetime(*map(int, match.groups()), tzinfo=JST).isoformat(timespec="seconds")
+        except ValueError:
+            pass
+    return day
+
+def _parse(content, requested, retrieved):
+    text = content.decode("utf-8", errors="strict")
+    parser = _DisclosureParser()
+    parser.feed(text)
+    if not parser.rows and not any(m in text for m in ("開示情報はありません", "開示情報がありません", "該当する情報がありません", "に開示された情報はありません")):
+        raise ValueError("Unrecognized TDnet index schema")
+    items = []
+    for row in parser.rows:
+        ticker = _ticker(row.get("kjCode"))
+        pdf = next((link["href"] for link in row.get("links", [])
+                    if _url_ok(link["href"]) and urlsplit(link["href"]).path.lower().endswith(".pdf")), None)
+        if not ticker or not pdf:
+            continue
+        items.append({"title": row["kjTitle"], "ticker": ticker, "providerCode": row.get("kjCode"), "companyName": row.get("kjName", ""),
+                      "publishedAt": parse_time(row.get("kjTime"), requested), "kind": "disclosure",
+                      "source": "TDnet公式公開", "sourceKind": "official_primary", "publisher": "TDnet / JPX",
+                      "url": pdf, "originalDocumentUrl": pdf, "sourceHost": HOST,
+                      "retrievedAt": retrieved, "docID": urlsplit(pdf).path.rsplit("/", 1)[-1][:-4]})
+    return items, [url for url in parser.next_pages if _url_ok(url)]

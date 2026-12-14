@@ -1,0 +1,363 @@
+"""Fixed single-instrument long research; no I/O, orders or fitted strategies."""
+from dataclasses import dataclass, asdict
+from datetime import datetime
+from decimal import Decimal, localcontext, ROUND_FLOOR, DecimalException
+from functools import wraps
+import hashlib
+import json
+from .cost_model import Costs, Target, amount, integer, evaluate, execution_price, fee, projection, calculation_context
+
+VERSION = 'zen.fixed-research/4-candidate'
+ZERO = Decimal(0)
+REGISTRY = ('sma-cross/1', 'fixed-channel-breakout/1')
+
+
+def fixed_calculation(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with localcontext(calculation_context()):
+            return function(*args, **kwargs)
+    return wrapped
+
+
+def time(value):
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError('aware explicit time required')
+    return value
+
+
+def text(value):
+    if type(value) is not str or not value.strip():
+        raise ValueError('nonblank identifier required')
+    return value
+
+
+def encode(value):
+    """Decimal strings, including negative P/L; never NaN or Infinity JSON."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError('nonfinite decimal')
+        return str(value)
+    if isinstance(value, datetime):
+        return time(value).isoformat()
+    if type(value) in (tuple, list):
+        return [encode(v) for v in value]
+    if type(value) is dict:
+        if any(type(k) is not str for k in value):
+            raise ValueError('string keys required')
+        return {k: encode(v) for k, v in value.items()}
+    if value is None or type(value) in (str, int, bool):
+        return value
+    raise ValueError('unsupported or float JSON value')
+
+
+def canonical(value):
+    return json.dumps(encode(value), sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+@dataclass(frozen=True)
+class Session:
+    key: str
+    opens: datetime
+    closes: datetime
+    decision_at: datetime
+
+    def __post_init__(self):
+        text(self.key)
+        if not time(self.opens) < time(self.closes) <= time(self.decision_at):
+            raise ValueError('session open < close <= signal decision required')
+
+
+@dataclass(frozen=True)
+class Bar:
+    session: str
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    available_at: datetime
+    captured_at: datetime
+    final: bool
+    halted: bool
+    executable_quantity: int | None
+    liquidity_available_at: datetime | None
+    original_id: str
+
+    def __post_init__(self):
+        text(self.session); text(self.original_id)
+        for k in ('open', 'high', 'low', 'close'):
+            object.__setattr__(self, k, amount(getattr(self, k), positive=True))
+        if not self.low <= min(self.open, self.close) <= max(self.open, self.close) <= self.high:
+            raise ValueError('inconsistent OHLC')
+        time(self.available_at); time(self.captured_at)
+        if self.captured_at < self.available_at or type(self.final) is not bool or type(self.halted) is not bool:
+            raise ValueError('capture/finality/halt contract')
+        if self.executable_quantity is not None:
+            integer(self.executable_quantity)
+        if self.liquidity_available_at is not None:
+            time(self.liquidity_available_at)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    snapshot_id: str
+    source_version: str
+    instrument: str
+    currency: str
+    generation: str
+    calendar_version: str
+    adjustment: str
+    dividend_policy: str
+    verified: bool
+    sessions: tuple
+    bars: tuple
+
+    def __post_init__(self):
+        for k in ('snapshot_id', 'source_version', 'instrument', 'currency', 'generation', 'calendar_version',
+                  'adjustment', 'dividend_policy'):
+            text(getattr(self, k))
+        if type(self.verified) is not bool or type(self.sessions) is not tuple or type(self.bars) is not tuple:
+            raise ValueError('immutable typed evidence required')
+        if not self.sessions or len(self.sessions) != len(self.bars):
+            raise ValueError('explicit complete session/bar mapping required; no fill')
+        if any(type(s) is not Session for s in self.sessions) or any(type(b) is not Bar for b in self.bars):
+            raise ValueError('typed session/bar required')
+        if len({s.key for s in self.sessions}) != len(self.sessions) or len({b.original_id for b in self.bars}) != len(self.bars):
+            raise ValueError('duplicate session or original bar id')
+        for i, (s, b) in enumerate(zip(self.sessions, self.bars)):
+            if s.key != b.session or b.available_at < s.closes:
+                raise ValueError('bar must be published after its own close')
+            if i and self.sessions[i - 1].decision_at >= s.opens:
+                raise ValueError('strict calendar order including decision cutoffs')
+
+
+@dataclass(frozen=True)
+class Strategy:
+    name: str
+    short: int
+    long: int
+    stop_fraction: Decimal
+    target_fraction: Decimal
+    max_holding_sessions: int
+
+    def __post_init__(self):
+        if self.name not in REGISTRY:
+            raise ValueError('only registered fixed strategies permitted')
+        integer(self.short, positive=True); integer(self.long, positive=True)
+        integer(self.max_holding_sessions, positive=True)
+        if not self.short < self.long or self.long > 10000:
+            raise ValueError('short < long <= 10000')
+        for k in ('stop_fraction', 'target_fraction'):
+            object.__setattr__(self, k, amount(getattr(self, k), positive=True))
+        if self.stop_fraction >= 1 or self.target_fraction > 1:
+            raise ValueError('bounded explicit risk/target fractions required')
+
+
+def prefix_hash(evidence, index):
+    integer(index)
+    if index >= len(evidence.bars):
+        raise ValueError('index outside evidence')
+    context = {k: getattr(evidence, k) for k in ('source_version', 'instrument', 'currency', 'generation',
+               'calendar_version', 'adjustment', 'dividend_policy', 'verified')}
+    context['bars'] = [vars(b) for b in evidence.bars[:index + 1]]
+    context['sessions'] = [vars(s) for s in evidence.sessions[:index + 1]]
+    return hashlib.sha256(canonical(context).encode()).hexdigest()
+
+
+@fixed_calculation
+def signal(evidence, strategy, index):
+    if type(evidence) is not Evidence or type(strategy) is not Strategy:
+        raise ValueError('typed evidence and strategy required')
+    digest = prefix_hash(evidence, index)
+    decision = evidence.sessions[index].decision_at
+    unknown = (not evidence.verified or evidence.adjustment not in ('raw-no-actions', 'split-adjusted') or
+               evidence.dividend_policy != 'excluded-no-total-return' or
+               any(getattr(evidence, k).strip().upper() in ('UNKNOWN', 'UNVERIFIED') for k in
+                   ('source_version', 'generation', 'calendar_version', 'instrument', 'currency')))
+    bars = evidence.bars[:index + 1]
+    if unknown or any(not b.final or b.available_at > decision or b.captured_at > decision for b in bars):
+        return {'state': 'UNKNOWN', 'reason': 'UNVERIFIED_OR_UNAVAILABLE_PREFIX', 'prefixHash': digest,
+                'observedAt': decision, 'index': index, 'strategyVersion': strategy.name}
+    if index < strategy.long:
+        state, reason = 'UNKNOWN', 'INSUFFICIENT_WARMUP'
+    elif strategy.name == 'sma-cross/1':
+        closes = [b.close for b in bars]
+        fast = sum(closes[-strategy.short:]) / strategy.short
+        slow = sum(closes[-strategy.long:]) / strategy.long
+        prev_fast = sum(closes[-strategy.short - 1:-1]) / strategy.short
+        prev_slow = sum(closes[-strategy.long - 1:-1]) / strategy.long
+        state, reason = ('SIGNAL', 'NEW_CLOSED_SMA_CROSS') if prev_fast <= prev_slow and fast > slow else ('WAIT', 'NO_NEW_CROSS')
+    else:
+        # Registered rolling HIGH channel, distinct from PX06 pivot/descending-line strategy.
+        level = max(b.high for b in bars[-strategy.long - 1:-1])
+        prev_level = max(b.high for b in bars[-strategy.long - 2:-2]) if index > strategy.long else level
+        state, reason = ('SIGNAL', 'NEW_CLOSED_FIXED_CHANNEL_CROSS') if bars[-2].close <= prev_level and bars[-1].close > level else ('WAIT', 'NO_NEW_CROSS')
+    return {'state': state, 'reason': reason, 'prefixHash': digest, 'observedAt': decision,
+            'index': index, 'strategyVersion': strategy.name}
+
+
+@fixed_calculation
+def metrics(trades, curve, turnover, initial_cash):
+    pnls = [t['pnl'] for t in trades]
+    wins = [p for p in pnls if p > 0]; losses = [p for p in pnls if p < 0]
+    gross_loss = -sum(losses, ZERO)
+    high, dd = initial_cash, ZERO
+    for point in curve:
+        high = max(high, point['equity'])
+        dd = max(dd, (high - point['equity']) / high)
+    return {'tradeCount': len(trades), 'winRate': Decimal(len(wins)) / len(trades) if trades else None,
+            'winRateReason': None if trades else 'ZERO_CLOSED_TRADES',
+            'profitFactor': sum(wins, ZERO) / gross_loss if gross_loss else None,
+            'profitFactorReason': None if gross_loss else 'ZERO_GROSS_LOSS',
+            'netRealizedPnl': sum(pnls, ZERO), 'averageWin': sum(wins, ZERO) / len(wins) if wins else None,
+            'averageLoss': sum(losses, ZERO) / len(losses) if losses else None,
+            'expectancy': sum(pnls, ZERO) / len(trades) if trades else None,
+            'meanR': sum((t['r'] for t in trades), ZERO) / len(trades) if trades else None,
+            'averageHoldingSessions': Decimal(sum(t['holdingSessions'] for t in trades)) / len(trades) if trades else None,
+            'maxDrawdown': dd if curve else None, 'drawdownReason': None if curve else 'NO_AVAILABLE_EQUITY_MARKS',
+            'netMarkedPnl': curve[-1]['equity'] - initial_cash if curve else None, 'turnover': turnover / initial_cash,
+            'benchmark': None, 'benchmarkReason': 'NO_BOUND_BENCHMARK', 'performanceValidated': False}
+
+
+@fixed_calculation
+def derived_prices(open_price, strategy):
+    """Model-derived levels only; never alter an observed OHLC price.
+
+    Floor to cost's12dp amount grid. A lower long stop cannot understate the
+    specified price loss; lower target never inflates exit price. This does not
+    guarantee conservative strategy performance (changed touch timing matters).
+    Reject collapsed/out-of-range levels explicitly instead of changing risk.
+    """
+    entry = amount(open_price, positive=True)
+    quantum = Decimal('0.000000000001')
+    stop = (entry * (1 - strategy.stop_fraction)).quantize(quantum, rounding=ROUND_FLOOR)
+    target = (entry * (1 + strategy.target_fraction)).quantize(quantum, rounding=ROUND_FLOOR)
+    try:
+        stop = amount(stop, positive=True); target = amount(target, positive=True)
+    except ValueError:
+        return {'state': 'UNKNOWN', 'reason': 'DERIVED_LEVEL_OUTSIDE_COST_AMOUNT_DOMAIN', 'stop': None, 'target': None}
+    if not stop < entry < target:
+        return {'state': 'UNKNOWN', 'reason': 'DERIVED_LEVELS_COLLAPSE_OR_INVALID_ORDER', 'stop': None, 'target': None}
+    return {'state': 'REPRESENTABLE', 'reason': None, 'stop': stop, 'target': target}
+
+
+@fixed_calculation
+def run(evidence, strategy, costs, *, initial_cash, limits, trial_count, run_id,
+        cancel_at=None, deadline=None, clock_points=(), max_steps=10000, start_index=0, end_index=None):
+    """One open whole-lot position, one all-out target, deterministic fixed fills.
+
+    Session capacity is explicit ex-ante information, never same-day total volume.
+    An unavailable/halted session cannot fill even a stop. Missing mark ends PARTIAL.
+    No automatic liquidation at the last sample; equity includes open holdings.
+    """
+    if type(evidence) is not Evidence or type(strategy) is not Strategy or type(costs) is not Costs:
+        raise ValueError('typed fixed run inputs required')
+    text(run_id); integer(trial_count, positive=True); integer(max_steps, positive=True)
+    integer(start_index); end = len(evidence.bars) if end_index is None else integer(end_index, positive=True)
+    if not start_index < end <= len(evidence.bars):
+        raise ValueError('bounded evaluation range required')
+    if cancel_at is not None: integer(cancel_at)
+    if deadline is not None:
+        time(deadline)
+        if type(clock_points) is not tuple or len(clock_points) != end - start_index:
+            raise ValueError('explicit per-step monotonic clock required for deadline')
+        if any(time(t) > time(u) for t, u in zip(clock_points, clock_points[1:])):
+            raise ValueError('clock must be monotonic')
+    cash = amount(initial_cash, positive=True)
+    if type(limits) is not dict or set(limits) != {'riskBudget', 'positionBudget', 'sectorBudget', 'liquidityQuantity'}:
+        raise ValueError('explicit remaining risk/position/sector/liquidity limits required')
+    for key, value in limits.items():
+        if value is not None:
+            integer(value) if key == 'liquidityQuantity' else amount(value)
+    trades, curve, signals, notices, fills = [], [], [], [], []
+    position = pending = None; turnover = ZERO; status = 'COMPLETED_FIXED'; processed = 0
+    for i in range(start_index, end):
+        if processed >= max_steps or (deadline is not None and clock_points[processed] >= deadline):
+            status = 'EXPIRED'; break
+        if cancel_at is not None and i >= cancel_at:
+            status = 'CANCELLED'; break
+        s, b = evidence.sessions[i], evidence.bars[i]
+        # Future/uncaptured final bars are not silently used for marks or fills.
+        if signal(evidence, strategy, i)['reason'] == 'UNVERIFIED_OR_UNAVAILABLE_PREFIX':
+            notices.append({'index': i, 'reason': 'UNAVAILABLE_MARK_OR_EXECUTION'}); status = 'PARTIAL_UNKNOWN'; break
+        capacity = b.executable_quantity if b.liquidity_available_at is not None and b.liquidity_available_at <= s.opens else None
+        can_trade = not b.halted and capacity is not None
+        if pending is not None and position is None:
+            if i <= pending['index'] or s.opens <= pending['observedAt']:
+                raise ValueError('same-session or pre-signal execution forbidden')
+            # Pending signals expire at this next explicit session, not an indefinite favorable retry.
+            if cash <= ZERO:
+                notices.append({'index': i, 'reason': 'INSOLVENT_NO_ENTRY'})
+            elif not can_trade:
+                notices.append({'index': i, 'reason': 'ENTRY_HALTED_OR_LIQUIDITY_UNKNOWN'})
+            else:
+                levels = derived_prices(b.open, strategy)
+                if levels['state'] != 'REPRESENTABLE':
+                    notices.append({'index': i, 'state': 'UNKNOWN', 'reason': levels['reason']})
+                else:
+                    stop, target = levels['stop'], levels['target']
+                    try:
+                        budgets = dict(limits); budgets['cashAvailable'] = cash
+                        if budgets['liquidityQuantity'] is not None:
+                            budgets['liquidityQuantity'] = min(integer(budgets['liquidityQuantity']), capacity)
+                        result = evaluate(entry=b.open, stop=stop, targets=(Target(target, '1'),), costs=costs, limits=budgets)
+                        if result['state'] == 'PASS_FIXED_COST_LIMITS':
+                            q = result['quantity']; p = projection(q, b.open, stop, (Target(target, '1'),), costs)
+                            cash -= p['cashRequired']; turnover += p['positionNotional']
+                            position = {'quantity': q, 'entryIndex': i, 'stop': stop, 'target': target,
+                                        'cashCost': p['cashRequired'], 'initialRisk': p['modeledStopLoss'], 'signal': pending,
+                                        'buyFee': p['buyFee']}
+                            fills.append({'kind': 'RESEARCH_FILL', 'side': 'buy', 'index': i, 'quantity': q,
+                                          'price': p['buyPrice'], 'fee': p['buyFee'], 'signalPrefix': pending['prefixHash']})
+                        else:
+                            notices.append({'index': i, 'reason': result['state'], 'detail': result['reasons']})
+                    except (ValueError, DecimalException) as error:
+                        notices.append({'index': i, 'state': 'UNKNOWN', 'reason': 'COST_PRICE_OR_AMOUNT_UNREPRESENTABLE',
+                                        'detail': str(error)})
+            pending = None
+        if position is not None:
+            q = position['quantity']; stop = position['stop']; target = position['target']
+            price = reason = None
+            if b.open <= stop: price, reason = b.open, 'GAP_STOP'
+            elif b.open >= target: price, reason = b.open, 'GAP_TARGET'
+            elif b.low <= stop: price, reason = stop, 'STOP_FIRST_AMBIGUOUS' if b.high >= target else 'STOP'
+            elif b.high >= target: price, reason = target, 'TARGET'
+            elif i - position['entryIndex'] + 1 >= strategy.max_holding_sessions: price, reason = b.close, 'HOLDING_EXPIRY'
+            if price is not None and (not can_trade or capacity < q):
+                notices.append({'index': i, 'reason': 'EXIT_UNFILLED_HALTED_OR_CAPACITY'}); price = None
+            if price is not None:
+                try:
+                    sell = execution_price(price, 'sell', costs); gross = sell * q; sell_fee = fee(gross, costs.sell, costs)
+                    net = gross - sell_fee; pnl = net - position['cashCost']; cash += net; turnover += gross
+                    trades.append({'entryIndex': position['entryIndex'], 'exitIndex': i, 'quantity': q, 'pnl': pnl,
+                                   'r': pnl / position['initialRisk'], 'fees': position['buyFee'] + sell_fee,
+                                   'holdingSessions': i - position['entryIndex'] + 1, 'exitRule': reason})
+                    fills.append({'kind': 'RESEARCH_FILL', 'side': 'sell', 'index': i, 'quantity': q,
+                                  'price': sell, 'fee': sell_fee, 'rule': reason}); position = None
+                except (ValueError, DecimalException) as error:
+                    notices.append({'index': i, 'state': 'UNKNOWN', 'reason': 'EXIT_COST_AMOUNT_UNREPRESENTABLE',
+                                    'detail': str(error)})
+        equity = cash + (position['quantity'] * b.close if position else ZERO)
+        curve.append({'index': i, 'cash': cash, 'equity': equity, 'openQuantity': position['quantity'] if position else 0})
+        sig = signal(evidence, strategy, i); signals.append(sig)
+        if sig['state'] == 'SIGNAL' and position is None:
+            pending = sig
+        processed += 1
+    result = {'version': VERSION, 'runId': run_id, 'status': status, 'snapshotId': evidence.snapshot_id,
+              'strategyVersion': strategy.name, 'strategyParameters': vars(strategy),
+              'costDependency': 'EXACT_COPY_COST_V3_SELECTED_POST_NOT_ASSUMED',
+              'costParameters': asdict(costs),
+              'sourceVersion': evidence.source_version, 'generation': evidence.generation,
+              'calendarVersion': evidence.calendar_version, 'evidencePrefixHash': prefix_hash(evidence, end - 1),
+              'trialCount': trial_count, 'range': [start_index, end], 'progress': {'processed': processed, 'total': end - start_index},
+              'signals': signals, 'fills': fills, 'trades': trades, 'curve': curve, 'notices': notices,
+              'openPosition': position, 'pendingSignal': pending, 'metrics': metrics(trades, curve, turnover, amount(initial_cash, positive=True)),
+              'derivedPricePolicy': 'MODEL_LEVELS_ONLY_FLOOR_12DP_REJECT_COLLAPSE_OR_DOMAIN',
+              'numericExecutionStatus': 'UNKNOWN' if any(n.get('state') == 'UNKNOWN' for n in notices) else 'REPRESENTABLE_FIXED',
+              'executionAuthorized': False, 'budgetStatus': 'UNKNOWN' if any(v is None for v in limits.values()) else 'EXPLICIT_CALLER_LIMITS',
+              'portfolioStatus': 'UNKNOWN_SINGLE_INSTRUMENT_ONLY',
+              'limitsScope': 'caller-supplied single-instrument remaining budgets; portfolio not proven',
+              'exitUnfilled': any(n['reason'] == 'EXIT_UNFILLED_HALTED_OR_CAPACITY' for n in notices),
+              'evaluationAccepted': False, 'simulationRules': {'sameBar': 'STOP_FIRST', 'pendingSignal': 'NEXT_SESSION_ONLY',
+                   'dividends': 'EXCLUDED_NO_TOTAL_RETURN', 'endOfSample': 'NO_FORCED_LIQUIDATION'}}
+    return encode(result)

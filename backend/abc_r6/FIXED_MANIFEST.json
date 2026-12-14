@@ -1,0 +1,419 @@
+{
+  "schema": "DAILYPLAN_RETAINED_PRODUCER_INPUT_PREPARATION_R6",
+  "status": "EDIT_ONLY_NOT_RUN",
+  "preparationRoot": "C:\\Users\\BRB33\\Documents\\Codex\\2026-10-18\\task\\zen-dailyplan-compose-integration-20261024-v2\\revision-6",
+  "sourceSHA256": "EA1D902E63061C83F5FE7DF4E2F68D8A96EA4DB6C5E92F610FB512717874F6C4",
+  "files": {
+    "daily_plan_data.py.bytes": {
+      "bytes": 81132,
+      "sha256": "EA1D902E63061C83F5FE7DF4E2F68D8A96EA4DB6C5E92F610FB512717874F6C4"
+    },
+    "fixed_guard.py": {
+      "bytes": 5500,
+      "sha256": "08DB492DFD8FA8B100976E359E3A8844BF361881FDCE5022234A86A482A181DA"
+    },
+    "managed_data_entry.py": {
+      "bytes": 19945,
+      "sha256": "6CC25AFD7A62B0A69186A0F75141DCC1FE447AD51AD0DACE1D9180D27D66B8E8"
+    },
+    "package-__init__.py.bytes": {
+      "bytes": 66,
+      "sha256": "1F8AD4EFE3EA96BF812439820C75CE975A366F05C96BE03F4E9D75C252D96E86"
+    },
+    "package-component_pins.py.bytes": {
+      "bytes": 663,
+      "sha256": "DE7C04B1801C5730F83F0775560D798726A4B23D84A8C5472C9DEC502AF26B33"
+    },
+    "package-consumer.py.bytes": {
+      "bytes": 17460,
+      "sha256": "D8CA714D3366F089E3C14D161B8CBF503CCE91BEF8DDF33455A18368E26576C8"
+    },
+    "package-cost_model.py.bytes": {
+      "bytes": 9426,
+      "sha256": "7804832B28712763FD9DB6FE3AC8C33641A825FCFC0FCFDC99E38DBF8258AC0E"
+    },
+    "package-evaluation_contract.py.bytes": {
+      "bytes": 9830,
+      "sha256": "EAA3E6FF76D172C744027FF528C25E0DB6CDC631A64A90BBBE4C9D01BE97823A"
+    },
+    "package-journal_contract.py.bytes": {
+      "bytes": 17448,
+      "sha256": "547955EDD20919AE72E0D6FFDB6D392ADB9FE7B884CFF0B0E932FE8535E16DAE"
+    },
+    "package-jpx_instrument.py.bytes": {
+      "bytes": 1225,
+      "sha256": "BC1B41CE6B0F060CED1A9D6EB9877239429A592E7FC9021746ABE3E34705D6E5"
+    },
+    "package-market_calendar.py.bytes": {
+      "bytes": 1689,
+      "sha256": "3E35E996079CBD8C73CBD68F8003054A023EBD31E678EFE9D829F18B8D8801FD"
+    },
+    "package-material_entry_policy.py.bytes": {
+      "bytes": 2187,
+      "sha256": "55340B4F6F4333318873FD94F193922D99F5E5B17C8A5ADB3E5AAFC75CF6EFC8"
+    },
+    "package-material_event_service.py.bytes": {
+      "bytes": 20727,
+      "sha256": "138CCBE5ED8F5175976CB0C1643905FA677BA9902644B1E017510A5A35CE3523"
+    },
+    "package-news_input_capture.py.bytes": {
+      "bytes": 17345,
+      "sha256": "A553C84369FBDE822D7DD87714F42D24CFE3DE6A048B186F718B38BCF6C625AA"
+    },
+    "package-observed_daily_contract.py.bytes": {
+      "bytes": 7670,
+      "sha256": "0FE8C734B441911D774B9DA74CEE5CCEE94C4BF3C0DA72A03F922535FD185441"
+    },
+    "package-portfolio_risk.py.bytes": {
+      "bytes": 37240,
+      "sha256": "FB677CE445DD0549FFAB961AF98840300B70DA3FF0575069A0918E0199F38920"
+    },
+    "package-research_engine.py.bytes": {
+      "bytes": 20840,
+      "sha256": "8793B2E023AC42E6E7F6EC2C9669DD73A38A0D1D009E0D57A33C57AB858F96B9"
+    },
+    "package-research_journal_wire.py.bytes": {
+      "bytes": 13682,
+      "sha256": "32108DD885FE5FE9CB0D75503BBEE0C15AC917E8E07DEC1AB88AF4688B29F69C"
+    },
+    "package-tdnet_index_data.py.bytes": {
+      "bytes": 5692,
+      "sha256": "33AE64A87E7646951306E027355D2BB733B2EC24F0C9B8E70547972AFD475835"
+    },
+    "source-price.bytes": {
+      "bytes": 11915,
+      "sha256": "D378F06D82F64BCF4DF8C88F5BB16A197E9A9EE8A80C7ED224F95B663958EF9B"
+    },
+    "source-px06.bytes": {
+      "bytes": 14819,
+      "sha256": "3A29025557E5EAD27E8DFCF8B98697CABA3310BDC91925FB4909AB2BEA9C2B8F"
+    },
+    "test_explicit_caller_fixed.py": {
+      "bytes": 9181,
+      "sha256": "C9531973E098E705BBBDBDD83E9B864DD348F37E6283493068394A7D0360DE59"
+    },
+    "test_news_connections_fixed.py": {
+      "bytes": 20469,
+      "sha256": "BDCE2AC43441FE1639049A46B37A8766DCBE38E3796278AAC73A1CA925B21089"
+    },
+    "test_producer_connections_fixed.py": {
+      "bytes": 23785,
+      "sha256": "A1B85DB695342575F68791E48F2D356EE5DA512AFF48DCA278854709C741F696"
+    },
+    "test_retained_news_inputs_fixed.py": {
+      "bytes": 7934,
+      "sha256": "75FC95F9CF3E24FD9F5C11237CB426C2C48DF31700F2F2D06C53C010A3018F4A"
+    },
+    "verified_bytes_bootstrap.txt": {
+      "bytes": 407,
+      "sha256": "9271DF198F7613FE472A6726BE0142F6EB8A7AAD76C147AD3BF6A929A0A8CDB7"
+    }
+  },
+  "packageModules": {
+    "zen_explicit": "package-__init__.py.bytes",
+    "zen_explicit.component_pins": "package-component_pins.py.bytes",
+    "zen_explicit.cost_model": "package-cost_model.py.bytes",
+    "zen_explicit.observed_daily_contract": "package-observed_daily_contract.py.bytes",
+    "zen_explicit.portfolio_risk": "package-portfolio_risk.py.bytes",
+    "zen_explicit.research_engine": "package-research_engine.py.bytes",
+    "zen_explicit.journal_contract": "package-journal_contract.py.bytes",
+    "zen_explicit.evaluation_contract": "package-evaluation_contract.py.bytes",
+    "zen_explicit.research_journal_wire": "package-research_journal_wire.py.bytes",
+    "zen_explicit.consumer": "package-consumer.py.bytes",
+    "zen_explicit.market_calendar": "package-market_calendar.py.bytes",
+    "zen_explicit.material_event_service": "package-material_event_service.py.bytes",
+    "zen_explicit.material_entry_policy": "package-material_entry_policy.py.bytes",
+    "zen_explicit.jpx_instrument": "package-jpx_instrument.py.bytes",
+    "zen_explicit.tdnet_index_data": "package-tdnet_index_data.py.bytes",
+    "zen_explicit.news_input_capture": "package-news_input_capture.py.bytes",
+    "zen_explicit.daily_plan_data": "daily_plan_data.py.bytes"
+  },
+  "packageLoadOrder": [
+    "zen_explicit",
+    "zen_explicit.component_pins",
+    "zen_explicit.cost_model",
+    "zen_explicit.observed_daily_contract",
+    "zen_explicit.portfolio_risk",
+    "zen_explicit.research_engine",
+    "zen_explicit.journal_contract",
+    "zen_explicit.evaluation_contract",
+    "zen_explicit.research_journal_wire",
+    "zen_explicit.consumer",
+    "zen_explicit.market_calendar",
+    "zen_explicit.material_event_service",
+    "zen_explicit.material_entry_policy",
+    "zen_explicit.jpx_instrument",
+    "zen_explicit.tdnet_index_data",
+    "zen_explicit.news_input_capture",
+    "zen_explicit.daily_plan_data"
+  ],
+  "caseIds": [
+    "I01",
+    "I02",
+    "I03",
+    "I04",
+    "I05",
+    "I06",
+    "I07",
+    "I08",
+    "I09",
+    "I10",
+    "I11",
+    "I12",
+    "I13",
+    "I14",
+    "I15",
+    "I16",
+    "I17",
+    "I18",
+    "I19",
+    "I20",
+    "J01",
+    "J02",
+    "J03",
+    "J04",
+    "J05",
+    "J06",
+    "N01",
+    "N02",
+    "N03",
+    "N04",
+    "N05",
+    "N06",
+    "N07",
+    "N08",
+    "N09",
+    "N10",
+    "N11",
+    "N12",
+    "N13",
+    "N14",
+    "N15",
+    "N16",
+    "P01",
+    "P02",
+    "P03",
+    "P04",
+    "P05",
+    "P06",
+    "P07",
+    "P08"
+  ],
+  "producerArtifacts": {
+    "source-portfolio": "package-portfolio_risk.py.bytes",
+    "source-journal": "package-research_journal_wire.py.bytes",
+    "source-consumer": "package-consumer.py.bytes",
+    "source-px06": "source-px06.bytes",
+    "source-price": "source-price.bytes",
+    "source-news-service": "package-material_event_service.py.bytes",
+    "source-news-gate": "package-material_entry_policy.py.bytes",
+    "source-news-calendar": "package-market_calendar.py.bytes"
+  },
+  "applicationBinding": {
+    "loader": "managed_data_entry.fixed_package",
+    "source": "held[asset] verified before guard/application stage, compiled directly once per fixed module",
+    "projectModules": 16,
+    "dailyPlanModules": 1,
+    "pathFinderFallback": false,
+    "packageSearchPath": [],
+    "loadedNamespaceCollision": "REJECT_WITHOUT_REPLACEMENT",
+    "allowedDirectStdlibRoots": [
+      "__future__",
+      "copy",
+      "dataclasses",
+      "datetime",
+      "decimal",
+      "fractions",
+      "functools",
+      "hashlib",
+      "json",
+      "math",
+      "re",
+      "email.utils",
+      "urllib.parse",
+      "xml.etree.ElementTree",
+      "typing",
+      "pathlib",
+      "html.parser"
+    ],
+    "actualImportResolutionTested": false,
+    "stdlibTransitiveImports": "Trusted interpreter stdlib; not the 10 project modules, not reimplemented or fully hashed",
+    "scope": "Fixed TEST_ONLY package; not a generic loader or normal app deployment",
+    "input": "I20/J6/N16/P8 authored TEST_ONLY cases, all NOT_RUN",
+    "output": "run-g0/result.json or run-g1/result.json; fixture output bytes remain test-local; no order route",
+    "fixedNewsAbsoluteImports": {
+      "material_event_service -> market_calendar": "zen_explicit.market_calendar",
+      "material_entry_policy -> material_event_service": "zen_explicit.material_event_service"
+    },
+    "newsCalls": [
+      "material_event_service.parse_material_datetime",
+      "material_event_service.material_age_days",
+      "material_event_service.material_tone",
+      "material_event_service.summarize_material_items",
+      "material_entry_policy.has_current_day_official_material",
+      "news_input_capture.capture_material_inputs -> retained native material pipeline"
+    ],
+    "notCalled": [
+      "server/LIVE",
+      "requests/providers/transports",
+      "TDnet caches/flight/thread logic",
+      "external AI"
+    ],
+    "newsDependencyTopLevel": "Existing calendar file reads are reached by producer date selection/material_item; old pure composition path did not call them. Calendar DATA binding for this fixed manager remains UNCONFIRMED.",
+    "newsPolicies": [
+      "REFERENCE_CONFIRMATION",
+      "A_JP_CURRENT_DAY_OFFICIAL_MATERIAL"
+    ],
+    "newsScope": "Original 6-item normalization and 8-item summary preserved; all supplied raw inputs retained before parse. No whole-provider or durable-custody proof."
+  },
+  "stages": {
+    "G0": {
+      "entry": "managed_data_entry.main G0",
+      "output": "run-g0/result.json",
+      "dataCases": 0,
+      "dummyBoundaryProbes": 5,
+      "applicationOrTestCompiled": false,
+      "executionPerformed": false
+    },
+    "G1": {
+      "entry": "managed_data_entry.main G1 -> fixed_package -> I/J/N/P cases",
+      "output": "run-g1/result.json",
+      "dataCases": 50,
+      "needsThisManifestG0": true,
+      "applicationOrTestCompiled": "ONLY_WHEN_ACTUALLY_RUN",
+      "executionPerformed": false
+    }
+  },
+  "route": {
+    "type": "normal exec_command managed interpreter, pinned -c bootstrap and held entry bytes",
+    "extraChildProcessesCreatedByEntry": 0,
+    "independentOwnerServiceCreated": false,
+    "additionalThreadsCreatedByEntry": 0,
+    "dataProcessOwnerAnomaliesTested": false,
+    "managedExitMustBeObservedExternally": true,
+    "uncertainOutcomeMustNotBeRerun": true,
+    "forcedTerminationAllowed": false
+  },
+  "budgets": {
+    "applicableDATAContract": null,
+    "approvedDeadline": null,
+    "coordinatorAllocationRecord": null,
+    "apiResourceReservationRequired": false,
+    "reuseRealB25_150_1": false,
+    "reuseOld60_5": false,
+    "reuseOld30": false,
+    "deadlineArgumentIsInternalAdapterDataNotNewCoordinatorRecordRequirement": true,
+    "checks": "before stages and each case; no hard real-time guarantee; original approved time must not restart"
+  },
+  "runtime": {
+    "path": "C:\\Users\\BRB33\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\python\\python.exe",
+    "bytes": 107312,
+    "sha256": "5640E9BE2FD33D05A1A9AE1228E2354609A69AB831605995EC4E2BD6DA8FFF5E",
+    "observedFileVersion": "3.12.14",
+    "launched": false,
+    "actualImportResolutionConfirmed": false,
+    "allStdlibHashingAddedAsRequirement": false,
+    "identitySource": "Existing v3 fixed runtime pin, not launched in this revision"
+  },
+  "boundary": {
+    "writeRootsDeclared": [
+      "C:\\Users\\BRB33\\Documents\\Codex\\2026-10-18\\task",
+      "C:\\Users\\BRB33\\AppData\\Local\\Temp"
+    ],
+    "networkDeclared": "restricted",
+    "targetOutwardAndLoopbackDenyReceipt": null,
+    "guardDummyChecksExecuted": 0,
+    "realServiceProbesExecuted": 0,
+    "effectiveEvidenceReference": "Prior v3 BOUNDARY_EVIDENCE.json; applicability to this new operation still unconfirmed"
+  },
+  "accounting": {
+    "assetFiles": 26,
+    "assetBytes": 378277,
+    "dailyPlanRawBytes": 81132,
+    "producerModuleRawBytes": 183190,
+    "appRawBytes": 264322,
+    "appOnceEachCompile64": 16916608,
+    "developmentTestRawBytes": 61369,
+    "developmentTestOnceEachCompile64": 3927616,
+    "helperRawBytes": 25852,
+    "helperOnceEachCompile64": 1654528,
+    "G1SourceRawBytes": 351543,
+    "G1OnceEachCompile64": 22498752,
+    "G1HeldAssetRawBytes": 357925,
+    "entryBase64Characters": 26596,
+    "appCompile64PlusTwoRawAssumption": 17445252,
+    "appDeltaFromR5": 24039,
+    "appCompile64PlusTwoRawDeltaFromR5": 1586574,
+    "newCaptureModuleRaw": 17345,
+    "newIndexModuleRaw": 5692,
+    "newJpxModuleRaw": 1225,
+    "serviceRawDelta": -223,
+    "tdnetMaximumPages": 6,
+    "tdnetOriginalPerPageLimit": 2097152,
+    "tdnetAcceptedHTMLRawMaximum": 12582912,
+    "rssAcceptedRawMaximum": 2000000,
+    "yahooInputUpperBytes": null,
+    "researchPacketUpperBytes": null,
+    "originalDocumentBodyUpperBytes": null,
+    "calendarDataUpperBytes": null,
+    "runtimeInputAllocation": "raw_limit_bytes and output_limit_bytes are per-operation caller allocation arguments; no valid allocation is supplied by this preparation",
+    "unknown": [
+      "request/JSON provider result upper bytes in original contract",
+      "decoded JSON/HTML tree/normalized/relationship/summary graphs",
+      "encoder pieces plus joined output coexist during serialization",
+      "retained inputs on error, partial outputs, exception traceback",
+      "runtime/stdlib/native/HTMLParser/calendars and compiler objects",
+      "argv/base64/PowerShell/origargv copies",
+      "P/O ownership overlap and durable commit copies"
+    ],
+    "actualCompileCount": 0,
+    "whole64MiBAccepted": false,
+    "manifestRawBytes": 16761,
+    "G1HeldAssetsPlusManifestRawBytes": 374686
+  },
+  "preservation": {
+    "revision5Frozen": true,
+    "sourceBaseRevision": 5,
+    "sourceBaseSHA256": "678D00D987A97AC090DCC2CCA485E8ECB6C03DE4444334E21D03E3F4398E382F",
+    "original13206BytePrefixSHA256": "BB0D443E6C5CE92EEC09F666E9864C402DBAB0DB0B3162F2392CF18A595BFED0",
+    "all26Revision5FilesUnchanged": "verified at start; final verification in INTEGRATION_RECORD",
+    "independentRegularCopies": true
+  },
+  "runReady": false,
+  "formalIndependentReviewPassed": false,
+  "ordersAuthorized": false,
+  "wholeTaskAccepted": 0,
+  "note": "EDIT_ONLY / NOT_RUN. Producer raw-input custody candidate; no fetch/server deployment/durable storage claim. R5 entry's stale source pin corrected only in R6.",
+  "newsContract": {
+    "request": "DAILY_PLAN_NEWS_REFERENCE_CANDIDATE_V4",
+    "capture": "DAILY_PLAN_NEWS_INPUT_CAPTURE_CANDIDATE_V2",
+    "status": "CANDIDATE_MAPPING_NOT_NATIVE_PRODUCER_SCHEMA",
+    "requiredPolicyExplicit": true,
+    "noAutomaticR4RequestMigration": true,
+    "sourceRelationshipGaps": "Optional event date/identity/relationships stay unconfirmed; no independent count/summary digest is asserted until mapping resolves.",
+    "originIdentity": "URL alone does not identify an original edition; differing retained original content/mapping at the same URL stays unresolved.",
+    "rawOriginal": "Optional opaque bytes linked by a digest field in separately retained JSON metadata; no automatic extraction or origin authentication.",
+    "AI": {
+      "entry": "explain_news_data",
+      "response": "NEWS_FACT_ORDER_CANDIDATE_V1",
+      "output": "NEWS_FIXED_EXPLANATION_CANDIDATE_V1",
+      "accepted": "Only a permutation of the complete fixed fact-ID set; values and references come from reverified DATA.",
+      "unsupported": "Free-text AI claims, extra values/URLs, omissions and malformed responses fall back to fixed output.",
+      "externalCalls": false
+    },
+    "PX11": "PARTIAL; executable expectations unrun; complete original capture and explanatory narrative remain unconnected",
+    "ordersAuthorized": false,
+    "missingOriginalURL": "Checked before optional relationship metadata; unknown relationship cannot bypass required original reference.",
+    "producerCapture": {
+      "schema": "MATERIAL_RETAINED_INPUT_CANDIDATE_V1",
+      "entry": "zen_explicit.news_input_capture.capture_material_inputs",
+      "rawOwnership": "caller owns custody before invocation, persists under its existing retention contract",
+      "crashDurableCommitImplemented": false,
+      "inputCoverage": "exact declared finite set; same default TDnet dates/max pages, discovered missing page and original failures stay incomplete",
+      "sourceCutoffs": "publication in original bodies, retrieval in descriptors, evaluation/input cutoff in request kept distinct",
+      "publicDocumentBodiesRetained": false,
+      "normalCallerDeployed": false
+    }
+  },
+  "captureCalendarDataBinding": null
+}

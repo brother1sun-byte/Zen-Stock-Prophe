@@ -1,0 +1,339 @@
+"""Fixed A material-input capture candidate, EDIT_ONLY / NOT_RUN.
+No transport, server, environment, cache, child, or file-write call.
+The caller owns custody before invocation and persists it under its existing
+retention contract. This dict handoff is not a crash-durable storage receipt.
+All bound inputs are retained before parsing; native display limits stay 6/8.
+"""
+from __future__ import annotations
+import datetime as dt
+import hashlib
+import json
+import math
+import re
+from urllib.parse import urlsplit
+from . import material_event_service as material
+from . import tdnet_index_data as index
+
+SCHEMA = 'MATERIAL_RETAINED_INPUT_CANDIDATE_V1'
+TDNET_BYTES = 2 * 1024 * 1024
+RSS_BYTES = 1_000_000
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+
+def _number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError('nonfinite JSON number')
+    return value
+
+
+def _constant(_):
+    raise ValueError('nonfinite JSON constant')
+
+
+def _json(raw):
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs,
+                      parse_float=_number, parse_constant=_constant)
+
+
+def _time(value):
+    if type(value) is not str:
+        raise ValueError('explicit aware time required')
+    stamp = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if stamp.tzinfo is None or stamp.utcoffset() is None:
+        raise ValueError('explicit aware time required')
+    return stamp
+
+
+def _fields(value, names):
+    if type(value) is not dict or set(value) != set(names):
+        raise ValueError('fixed capture fields')
+
+
+def capture_material_inputs(request_raw, retained_artifacts, custody, *,
+                            raw_limit_bytes, output_limit_bytes, allocation_ref):
+    """Accept already retained bytes for one fixed operation, never acquire them.
+
+    Limits are the caller's operation allocation, not newly invented product
+    input sizes or permission. Their validity must be established externally.
+    A nonempty custody cannot be resumed or overwritten by calling again.
+    Calendar date selection/eligibility reuse the existing calendar functions;
+    their local-file dependency still needs its normal execution conditions.
+    """
+    if type(custody) is not dict or custody:
+        raise ValueError('fresh caller-owned custody required')
+    if type(retained_artifacts) is not dict:
+        raise ValueError('retained input dictionary required')
+    custody.update(status='RETAINED', requestRaw=request_raw,
+        originals=dict(retained_artifacts), outputs={}, partialOutputs={},
+        events=[], firstObservedFailure=None, allocationVerified=False,
+        durableCommitConfirmed=False, ordersAuthorized=False)
+    stage = 'bounds'
+    used_output = 0
+
+    def failure(where, error):
+        if custody['firstObservedFailure'] is None:
+            custody['firstObservedFailure'] = dict(stage=where, errorType=type(error).__name__)
+
+    def encode_output(name, value):
+        nonlocal used_output
+        if name in custody['outputs'] or name in custody['partialOutputs']:
+            raise ValueError('output overwrite')
+        chunks = custody['partialOutputs'][name] = []
+        size = 0
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        for text in encoder.iterencode(value):
+            chunk = text.encode('utf-8')
+            if used_output + size + len(chunk) > output_limit_bytes:
+                raise ValueError('operation output allocation exceeded')
+            chunks.append(chunk)
+            size += len(chunk)
+        raw = b''.join(chunks)
+        custody['outputs'][name] = raw
+        del custody['partialOutputs'][name]
+        used_output += len(raw)
+        return dict(artifactRef=name, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest().upper())
+
+    def save(name, value):
+        try:
+            return encode_output(name, value)
+        except BaseException as error:
+            failure('retain-output:' + name, error)
+            raise
+
+    try:
+        if (type(request_raw) is not bytes
+                or any(type(k) is not str or type(v) is not bytes
+                       for k, v in custody['originals'].items())
+                or type(raw_limit_bytes) is not int or raw_limit_bytes <= 0
+                or type(output_limit_bytes) is not int or output_limit_bytes <= 0
+                or type(allocation_ref) is not str or not allocation_ref):
+            raise ValueError('explicit retained-byte allocation required')
+        total = len(request_raw) + sum(len(v) for v in custody['originals'].values())
+        custody.update(rawBytes=total, rawLimitBytes=raw_limit_bytes,
+                       outputLimitBytes=output_limit_bytes, allocationReference=allocation_ref)
+        if total > raw_limit_bytes:
+            raise ValueError('operation raw allocation exceeded')
+        stage = 'request'
+        request = _json(request_raw)
+        _fields(request, ('schema', 'operationId', 'ownerId', 'inputVersion', 'evaluatedAt',
+                          'inputCutoff', 'ticker', 'companyName', 'includeJQuants',
+                          'requestedDates', 'rssCodeURL', 'rssRecentURL', 'inputs'))
+        if (request['schema'] != SCHEMA or type(request['includeJQuants']) is not bool
+                or any(type(request[k]) is not str or not request[k]
+                       for k in ('operationId', 'ownerId', 'inputVersion', 'ticker'))
+                or type(request['companyName']) is not str
+                or any(type(request[k]) is not str for k in ('rssCodeURL', 'rssRecentURL'))):
+            raise ValueError('fixed operation identity')
+        current, cutoff = _time(request['evaluatedAt']), _time(request['inputCutoff'])
+        if cutoff > current:
+            raise ValueError('cutoff after evaluation')
+        ticker = index.normalize_decision_ticker(request['ticker'])
+        custody.update(operationId=request['operationId'], ownerId=request['ownerId'],
+            inputVersion=request['inputVersion'], evaluatedAt=request['evaluatedAt'],
+            inputCutoff=request['inputCutoff'])
+        # Preserve the saved A default: current date plus at most one prior
+        # trading date. Missing-calendar behavior is the original algorithm.
+        calendar_checks = []
+        dates = index._dates(current, 2, status_sink=calendar_checks)
+        calendar_known = all(value.get('calendarStatus') == 'available' for value in calendar_checks)
+        custody['dateSelectionCalendarKnown'] = calendar_known
+        del calendar_checks
+        if request['requestedDates'] != [day.isoformat() for day in dates]:
+            raise ValueError('declared dates differ from existing A selection')
+        descriptions = request['inputs']
+        if type(descriptions) is not list:
+            raise ValueError('fixed input descriptors')
+        by_id, page_ids = {}, {}
+        for entry in descriptions:
+            _fields(entry, ('id', 'kind', 'sourceURL', 'retrievedAt', 'sha256', 'bytes', 'complete', 'responseStatus'))
+            identifier, kind = entry['id'], entry['kind']
+            if (type(identifier) is not str or identifier in by_id
+                    or identifier not in custody['originals']
+                    or type(entry['complete']) is not bool
+                    or type(entry['bytes']) is not int or entry['bytes'] < 0
+                    or type(entry['sha256']) is not str
+                    or entry['responseStatus'] is not None and type(entry['responseStatus']) is not int
+                    or entry['sourceURL'] is not None and type(entry['sourceURL']) is not str):
+                raise ValueError('fixed original descriptor')
+            raw = custody['originals'][identifier]
+            if entry['bytes'] != len(raw) or entry['sha256'] != hashlib.sha256(raw).hexdigest().upper():
+                raise ValueError('retained original changed')
+            if _time(entry['retrievedAt']) > current:
+                raise ValueError('retrieval after evaluation')
+            if kind == 'TDNET_HTML':
+                url = entry['sourceURL']
+                if not index._url_ok(url):
+                    raise ValueError('TDnet source URL')
+                match = re.fullmatch(r'/inbs/I_list_(\d{3})_(\d{8})\.html', urlsplit(url).path)
+                if not match or len(raw) > TDNET_BYTES:
+                    raise ValueError('original TDnet page boundary')
+                day = index._index_date(match[2])
+                position = (day, int(match[1]))
+                if day not in dates or position in page_ids:
+                    raise ValueError('duplicate or out-of-scope TDnet page')
+                page_ids[position] = identifier
+            elif kind in ('RSS_CODE', 'RSS_RECENT'):
+                if identifier != kind.lower() or len(raw) > RSS_BYTES:
+                    raise ValueError('original RSS input boundary')
+            elif kind in ('YAHOO_JSON', 'RESEARCH_JSON'):
+                if identifier != ('yahoo' if kind == 'YAHOO_JSON' else 'research'):
+                    raise ValueError('fixed provider input ID')
+            else:
+                raise ValueError('unsupported input kind')
+            by_id[identifier] = entry
+        if (set(by_id) != set(custody['originals']) or 'yahoo' not in by_id
+                or by_id['yahoo']['kind'] != 'YAHOO_JSON'):
+            raise ValueError('exact declared complete input set required')
+        if any(sum(day == key[0] for key in page_ids) > 3 for day in dates):
+            raise ValueError('existing three-page-per-date boundary')
+        if (('research' in by_id) != request['includeJQuants']
+                or 'research' in by_id and by_id['research']['kind'] != 'RESEARCH_JSON'):
+            raise ValueError('fixed research input branch')
+        custody['inputDescriptors'] = descriptions
+        used = set()
+
+        def read(identifier):
+            if identifier not in by_id:
+                error = ValueError('required retained input missing')
+                failure('read:' + identifier, error)
+                raise error
+            used.add(identifier)
+            custody['events'].append(dict(stage='READ', artifactRef=identifier))
+            entry = by_id[identifier]
+            status = entry['responseStatus']
+            if (entry['kind'] == 'TDNET_HTML' and status != 200
+                    or entry['kind'] in ('RSS_CODE', 'RSS_RECENT') and
+                    (type(status) is not int or not 100 <= status < 400)):
+                error = ValueError('retained response status failed or unknown')
+                failure('response:' + identifier, error)
+                raise error
+            if not by_id[identifier]['complete']:
+                error = ValueError('input transport/result incomplete')
+                failure('read:' + identifier, error)
+                raise error
+            return custody['originals'][identifier]
+
+        def provider_json(identifier):
+            try:
+                return _json(read(identifier))
+            except Exception as error:
+                failure('json:' + identifier, error)
+                raise
+
+        def official(_ticker):
+            items, completed, failed, ranges = [], [], [], []
+            truncated = False
+            for day in dates:
+                seen, queue = set(), [1]
+                try:
+                    while queue and len(seen) < 3:
+                        page = queue.pop(0)
+                        if page in seen:
+                            continue
+                        identifier = page_ids.get((day, page), 'missing-tdnet-page')
+                        raw = read(identifier)
+                        try:
+                            page_items, links = index._parse(raw, day.isoformat(),
+                                                           by_id[identifier]['retrievedAt'])
+                        except Exception as error:
+                            failure('tdnet-parse:' + identifier, error)
+                            raise
+                        start = len(items)
+                        items.extend(page_items)
+                        ranges.append(dict(artifactRef=identifier, start=start, count=len(page_items)))
+                        del page_items
+                        seen.add(page)
+                        for link in links:
+                            match = re.fullmatch(rf'/inbs/I_list_(\d{{3}})_{day:%Y%m%d}\.html',
+                                                 urlsplit(link).path)
+                            if match:
+                                following = int(match[1])
+                                if following not in seen and following not in queue:
+                                    queue.append(following)
+                    if queue:
+                        truncated = True
+                    else:
+                        completed.append(day.isoformat())
+                except Exception:
+                    failed.append(day.isoformat())
+            gaps = [(min(dates) + dt.timedelta(days=i)).isoformat()
+                    for i in range((max(dates) - min(dates)).days + 1)
+                    if min(dates) + dt.timedelta(days=i) not in dates]
+            coverage = dict(requestedDates=[d.isoformat() for d in dates], completedDates=completed,
+                unscannedDates=gaps, failedDates=failed, truncated=truncated,
+                complete=len(completed) == len(dates) and not failed and not truncated and not gaps,
+                maxPagesPerDate=3, budgetSeconds=8)
+            # budgetSeconds is the old output field, not a new DATA deadline.
+            custody['tdnetBeforeURLMerge'] = save('tdnet-before-url-merge', dict(items=items, pageRanges=ranges))
+            merged = list({item['url']: item for item in items}.values())
+            scoped = [item for item in merged if item.get('ticker') == ticker]
+            status = 'success' if coverage['complete'] else 'partial' if items or completed else 'fetch_failed'
+            if coverage['complete']:
+                status = 'success' if scoped else 'no_data'
+            custody['tdnetCoverage'] = coverage
+            return dict(status=status, ticker=ticker, provider='TDnet', sourceKind='official_primary',
+                observedAt=current.astimezone(index.JST).isoformat(), items=scoped, coverage=coverage)
+
+        class RetainedRSS:
+            def __init__(self, raw):
+                self.content = raw
+            def raise_for_status(self):
+                return None
+            def iter_content(self, chunk_size):
+                yield self.content
+
+        def retained_rss(url, **_unused):
+            identifier = 'rss_code' if url == request['rssCodeURL'] else (
+                'rss_recent' if url == request['rssRecentURL'] else None)
+            if identifier is None:
+                error = ValueError('unbound RSS URL')
+                failure('rss-url', error)
+                raise error
+            raw = read(identifier)
+            if by_id[identifier]['sourceURL'] != url:
+                error = ValueError('retained RSS URL mismatch')
+                failure('rss-url', error)
+                raise error
+            return RetainedRSS(raw)
+
+        def normalized(**lists):
+            custody['normalizedInputs'] = {name: save('normalized-' + name, values)
+                                           for name, values in lists.items()}
+
+        stage = 'native-material'
+        result = material.material_events_for_ticker(
+            ticker, request['companyName'], include_jquants=request['includeJQuants'],
+            normalize_ticker=index.normalize_decision_ticker,
+            yahoo_news_provider=lambda _: provider_json('yahoo'), http_get=retained_rss,
+            tdnet_recent_rss_url=request['rssRecentURL'],
+            tdnet_code_url_template=request['rssCodeURL'],
+            research_packet=(lambda _: provider_json('research')) if request['includeJQuants'] else None,
+            official_disclosure_provider=official, now=current, retain_normalized_inputs=normalized)
+        stage = 'result'
+        custody['nativeSummary'] = save('native-summary', result)
+        unused = sorted(set(by_id) - used)
+        complete = (all(entry['complete'] for entry in descriptions)
+                    and custody['firstObservedFailure'] is None
+                    and calendar_known and not unused
+                    and (custody.get('tdnetCoverage') or {}).get('complete') is True)
+        custody.update(status='NATIVE_RETURNED', usedInputIds=sorted(used), unusedInputIds=unused,
+            declaredInputCoverageComplete=complete, outputBytes=used_output,
+            coverageMeaning='FIXED_DECLARED_INPUT_SET_ONLY_NOT_PROVIDER_AUTHENTICATION',
+            nativeSuppressedFailuresFullyObservable=False, calendarExecutionProven=False,
+            publicDocumentBodiesRetained=False, originalTimeSemantics='SOURCE_METADATA_AND_NATIVE_OUTPUT_DISTINCT',
+            providerJSONMeaning='ENTIRE_SUPPLIED_PROVIDER_RESULT_NOT_CLAIMED_HTTP_TRANSPORT',
+            performanceAccepted=False, tradeEligibilityAccepted=False)
+        return result
+    except BaseException as error:
+        failure(stage, error)
+        custody['status'] = 'FAILED'
+        raise

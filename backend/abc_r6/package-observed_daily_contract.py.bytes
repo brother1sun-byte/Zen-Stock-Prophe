@@ -1,0 +1,145 @@
+"""Pure A observation -> versioned C intake; no provider or storage access.
+
+This contract describes supplied evidence, not its authenticity or usage rights.
+Missing upstream facts remain unknown. A daily observation cannot establish a
+complete monthly window, a publication generation, or a historical replay.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import math
+import re
+
+CONTRACT_VERSION = "zen.observed-daily/1"
+_TICKER = re.compile(r"[0-9A-Z]{4}\.T\Z")
+_BASES = {"unknown", "unadjusted", "split_adjusted", "total_return_adjusted"}
+_JST = dt.timezone(dt.timedelta(hours=9))
+_MAX_NUMERIC = 1e18
+
+
+def _aware(value):
+    if not isinstance(value, str):
+        raise ValueError("aware ISO timestamp required")
+    result = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError("aware ISO timestamp required")
+    return result
+
+
+def _date(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("ISO session date required")
+    return dt.date.fromisoformat(value)
+
+
+def _price(value, *, volume=False):
+    return (type(value) in (int, float) and abs(value) <= _MAX_NUMERIC and math.isfinite(value)
+            and (value >= 0 if volume else value > 0))
+
+
+def adapt_observation(payload, *, observation_id, decision_at, published_generation=None):
+    """Return a deterministic, detached intake record or reject malformed input.
+
+    observation_id must equal A's canonical observation hash. This check only
+    binds bytes; no provider, licensing, or finality attestation is inferred.
+    published_generation, when present, is an explicit caller assertion and is
+    never taken from capture.runId or universeIdentity.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("observation must be an object")
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if not isinstance(observation_id, str) or digest != observation_id:
+        raise ValueError("observation identity mismatch")
+    value = json.loads(body)
+    if (type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+            or value.get("market") != "JP" or value.get("product") != "stock"
+            or value.get("currency") != "JPY" or value.get("interval") != "1d"
+            or not isinstance(value.get("ticker"), str)
+            or not _TICKER.fullmatch(value["ticker"])):
+        raise ValueError("unsupported observation identity or interval")
+    provider = value.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError("provider required")
+    for container in (value, value.get("dataQuality", {})):
+        if not isinstance(container, dict):
+            raise ValueError("invalid provenance")
+        for key in ("synthetic", "isSynthetic", "is_synthetic"):
+            if key in container and (type(container[key]) is not bool or container[key]):
+                raise ValueError("synthetic or malformed provenance")
+    if str(value.get("source", "")).strip().lower() == "synthetic":
+        raise ValueError("synthetic provenance")
+    decision = _aware(decision_at)
+    fetched = _aware(value.get("fetchedAt"))
+    if fetched > decision:
+        raise ValueError("observation acquired after decision")
+    request = value.get("request")
+    if (not isinstance(request, dict) or not isinstance(request.get("priceBasis"), str)
+            or request["priceBasis"] not in _BASES):
+        raise ValueError("price basis required")
+    target = _date(request.get("targetSession"))
+    if target > min(fetched.astimezone(_JST).date(), decision.astimezone(_JST).date()):
+        raise ValueError("future target session")
+    generation = None
+    if published_generation is not None:
+        if not isinstance(published_generation, dict):
+            raise ValueError("invalid publication generation")
+        if (published_generation.get("contractVersion") != CONTRACT_VERSION
+                or published_generation.get("observationIds") != [observation_id]
+                or not isinstance(published_generation.get("generationId"), str)
+                or not published_generation["generationId"].strip()
+                or not fetched <= _aware(published_generation.get("publishedAt")) <= decision):
+            raise ValueError("publication generation binding mismatch")
+        generation = json.loads(json.dumps(published_generation, allow_nan=False))
+    rows = value.get("bars")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 20000:
+        raise ValueError("bounded daily bars required")
+    previous = None
+    converted = []
+    reasons = ["SOURCE_ATTESTATION_UNKNOWN", "USAGE_PERMISSION_UNKNOWN",
+               "CALENDAR_SCHEDULE_UNKNOWN", "FINALITY_EVIDENCE_UNKNOWN",
+               "BAR_PUBLICATION_TIME_UNKNOWN", "BAR_END_TIME_UNKNOWN",
+               "DAILY_HISTORY_IS_NOT_MONTHLY_WINDOW"]
+    if generation is None:
+        reasons.append("PUBLICATION_GENERATION_UNKNOWN")
+    if request["priceBasis"] == "unknown":
+        reasons.append("ADJUSTMENT_UNKNOWN")
+    synthetic_known = any(value.get(key) is False for key in ("synthetic", "isSynthetic", "is_synthetic"))
+    if not synthetic_known:
+        reasons.append("SYNTHETIC_PROVENANCE_UNKNOWN")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid bar")
+        for container in (row, row.get("dataQuality", {})):
+            if not isinstance(container, dict):
+                raise ValueError("invalid bar provenance")
+            for key in ("synthetic", "isSynthetic", "is_synthetic"):
+                if key in container and (type(container[key]) is not bool or container[key]):
+                    raise ValueError("synthetic or malformed bar provenance")
+        session = _date(row.get("date"))
+        if session > target or (previous is not None and session <= previous):
+            raise ValueError("daily chronology mismatch")
+        previous = session
+        if any(not _price(row.get(k)) for k in ("open", "high", "low", "close")):
+            raise ValueError("finite positive OHLC required")
+        if not _price(row.get("volume"), volume=True):
+            raise ValueError("finite nonnegative volume required")
+        if not (row["low"] <= row["open"] <= row["high"] and row["low"] <= row["close"] <= row["high"]):
+            raise ValueError("inconsistent OHLC")
+        converted.append({"originalId": f"{observation_id}:1d:{row['date']}",
+                          "sessionDate": row["date"],
+                          **{k: row[k] for k in ("open", "high", "low", "close", "volume")},
+                          "acquiredAt": value["fetchedAt"], "endedAt": None,
+                          "publishedAt": None, "availableAt": None,
+                          "finality": "UNKNOWN", "completeSession": None})
+    return {"contractVersion": CONTRACT_VERSION, "instrumentId": f"JP:stock:{value['ticker']}",
+            "currency": "JPY", "interval": "1d", "provider": provider,
+            "observationId": observation_id, "generation": generation,
+            "generationAssurance": "CALLER_ASSERTION_ONLY" if generation else "UNKNOWN",
+            "decisionAt": decision_at, "fetchedAt": value["fetchedAt"],
+            "priceBasis": request["priceBasis"], "dailyBarCount": len(converted),
+            "completeMonthlyBarCount": None, "analysisState": "UNKNOWN",
+            "reasons": reasons, "bars": converted}

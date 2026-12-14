@@ -1,0 +1,5 @@
+# Hash-pinned payloads: never normalize line endings or apply text diff checks.
+backend/abc_r6/*.bytes -text -diff
+backend/abc_r6/FIXED_MANIFEST.json -text
+# Audit patches contain significant single-space context lines.
+docs/abc-r6/*.patch -text whitespace=-blank-at-eol

@@ -12,7 +12,10 @@ import re
 from datetime import date, timedelta
 from typing import Any, Callable
 
-import requests
+if __package__:
+    from . import research_http as requests
+else:
+    import research_http as requests
 
 
 V1_API_BASE = "https://api.jquants.com/v1"
