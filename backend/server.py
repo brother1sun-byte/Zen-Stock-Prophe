@@ -37,9 +37,9 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 if __package__:
-    from .abc_daily_plan import abc_daily_plan as read_abc_daily_plan, router as abc_daily_plan_router
+    from .abc_daily_plan import abc_daily_plan as read_abc_daily_plan
 else:
-    from abc_daily_plan import abc_daily_plan as read_abc_daily_plan, router as abc_daily_plan_router
+    from abc_daily_plan import abc_daily_plan as read_abc_daily_plan
 
 try:
     from alert_engine import build_watchlist_alert_report
@@ -3883,7 +3883,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Zen Stock Prophet Pro", version="1.2.0", lifespan=lifespan)
-app.include_router(abc_daily_plan_router)
+app.add_api_route("/api/abc/daily-plan", read_abc_daily_plan, methods=["GET"])
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_CORS_ORIGINS,

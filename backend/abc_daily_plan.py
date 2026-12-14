@@ -16,10 +16,6 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
-
-router = APIRouter()
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "abc_r6"
 MANIFEST_SHA = "FE64CE9469E54F87F52F90A13982A7FBB5C213F429ED0B53401B8E6A9C0C6CB3"
@@ -532,13 +528,15 @@ def _reclaim_after_large_read():
             pass  # Optional reclaim must not replace the verified API result.
 
 
-@router.get("/api/abc/daily-plan")
 def abc_daily_plan():
     # Only the small response crosses back to the HTTP thread.
     return _reader.submit(_abc_daily_plan).result()
 
 
 def _abc_daily_plan():
+    # The file publisher shares this module but never needs the HTTP stack.
+    from fastapi.responses import JSONResponse
+
     candidate = None
     scope = os.getenv("ZEN_ABC_DATA_SCOPE", "PRODUCT")
     status, body = 503, {"status": "unavailable", "reason": "candidate_unavailable"}
