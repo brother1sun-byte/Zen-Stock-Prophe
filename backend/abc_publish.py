@@ -55,7 +55,7 @@ def main():
     if not args.source.is_absolute() or not args.destination.is_absolute():
         parser.error("absolute local paths required")
     try:
-        receipt = acquire_and_publish(lambda: read_source(args.source), destination=args.destination)
+        receipt = acquire_and_publish(lambda: read_source(args.source), destination=args.destination, _prepare_runtime=True)
     except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
         print("Publication failed:", type(error).__name__, file=sys.stderr)
         return 1

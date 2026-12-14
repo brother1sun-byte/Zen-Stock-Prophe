@@ -354,7 +354,7 @@ def _record_state(target, state):
             tmp.unlink(missing_ok=True)
 
 
-def acquire_and_publish(acquire, *, destination: Path):
+def acquire_and_publish(acquire, *, destination: Path, _prepare_runtime=False):
     """Record the producer attempt before invoking acquire() for native R6 inputs."""
     target = _local_target(destination)
     generation = uuid.uuid4().hex
@@ -363,6 +363,13 @@ def acquire_and_publish(acquire, *, destination: Path):
     with _writer(target, generation):
         _record_state(target, state)
         phase = "acquisition"
+        if _prepare_runtime and sys.platform == "linux":
+            try:
+                _load_runtime()
+            except Exception:
+                pass  # The original validation path still handles failures.
+            else:
+                _reclaim_after_large_read()
         try:
             request_raw, retained = acquire()
             phase = "validation"
