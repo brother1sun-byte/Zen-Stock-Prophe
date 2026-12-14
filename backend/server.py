@@ -24,7 +24,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
-import requests
+if __package__:
+    from . import research_http as requests
+else:
+    import research_http as requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse

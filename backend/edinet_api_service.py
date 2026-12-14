@@ -11,7 +11,10 @@ import os
 import re
 from typing import Any, Callable
 
-import requests
+if __package__:
+    from . import research_http as requests
+else:
+    import research_http as requests
 
 EDINET_DOCUMENTS_ENDPOINT = "https://disclosure.edinet-fsa.go.jp/api/v2/documents.json"
 MAX_RANGE_DAYS = 5
