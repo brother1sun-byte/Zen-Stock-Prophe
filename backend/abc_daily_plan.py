@@ -5,11 +5,13 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -506,6 +508,30 @@ def _publication(target):
         raise PublicationUnavailable("publication_unverified") from error
 
 
+@lru_cache(maxsize=1)
+def _allocator_trim():
+    """Resolve optional glibc page reclamation without changing its policy."""
+    if sys.platform != "linux":
+        return None
+    try:
+        import ctypes
+        trim = ctypes.CDLL(None).malloc_trim
+        trim.argtypes = (ctypes.c_size_t,)
+        trim.restype = ctypes.c_int
+        return trim
+    except (AttributeError, ImportError, OSError):
+        return None
+
+
+def _reclaim_after_large_read():
+    trim = _allocator_trim()
+    if trim is not None:
+        try:
+            trim(0)
+        except OSError:
+            pass  # Optional reclaim must not replace the verified API result.
+
+
 @router.get("/api/abc/daily-plan")
 def abc_daily_plan():
     # Only the small response crosses back to the HTTP thread.
@@ -516,6 +542,8 @@ def _abc_daily_plan():
     candidate = None
     scope = os.getenv("ZEN_ABC_DATA_SCOPE", "PRODUCT")
     status, body = 503, {"status": "unavailable", "reason": "candidate_unavailable"}
+    retained = None
+    large_read = False
     try:
         configured_id = json.loads(_read_file(ROOT / "abc_candidate.json", 4096))["candidateId"]
         if not isinstance(configured_id, str) or not configured_id or scope not in ("PRODUCT", "SYNTHETIC"):
@@ -529,11 +557,13 @@ def _abc_daily_plan():
         publication = _publication(target)
         body["reason"] = "handoff_invalid"
         request_raw, request, retained = _read_handoff(target, publication)
+        large_read = sum(map(len, retained.values())) >= 8 * 1024 * 1024
         body["reason"] = "runtime_unavailable"
         compose = _load_runtime()
         body["reason"] = "handoff_invalid"
         as_of, projection = _compose_native(request_raw, request, retained, compose)
-        del request_raw, request, retained
+        del request_raw, request
+        retained = None
         if _publication(target) != publication:
             raise PublicationUnavailable("publication_mismatch")
         status, body = 200, {"status": "available", "asOf": as_of, "plan": projection,
@@ -545,6 +575,13 @@ def _abc_daily_plan():
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError,
             RecursionError, OverflowError, ArithmeticError, ImportError):
         pass
+    finally:
+        # Do not retain decoded originals in the long-lived reader. Reclaim
+        # free allocator pages before its next queued large validation, without
+        # caching any response or changing the handoff / asset verification.
+        retained = None
+        if large_read:
+            _reclaim_after_large_read()
     observed_at = datetime.now(timezone.utc)
     if status == 200:
         body["freshness"] = _freshness(as_of, projection["plan"]["definition"], observed_at)

@@ -66,3 +66,9 @@ Linuxの近上限合成プローブは `python -B -m tools.probe_abc_handoff_mem
 V1外側JSONの単一読込みだけを比較し、合成33,467,232 Bを3回、同一デコードSHAで確認。
 Python計測ピークは旧125,503,147 B、新25,242,745 B。プロセスRSSは旧最大160,149,504 B、新最大60,227,584 B。
 デコード後の製品実データ解析、同時リクエスト、発行工程、Windowsの親子処理は含まない。
+
+### 12/14 Linux Web: reclaim free pages after large ABC reads
+
+- For a decoded handoff of at least 8 MiB, discard its byte references and ask glibc to return already-free allocator pages before the serialized reader accepts the next request. On platforms without the allocator operation this is a no-op. No global allocator tuning, response caching, or Windows R6 changes. Full byte digests, publication generation/recheck, response freshness and order suppression are unchanged.
+- Same 32,352,542 B synthetic wire input, four simultaneous HTTP requests, two runs per tree: server RSS max during requests 102,244,352 → 100,990,976 B, and after responses through shutdown 102,338,560 → 90,591,232 B. Alternating same-host baseline/candidate/candidate/baseline: request max 102,330,368 → 101,654,528 B, after responses 102,412,288 → 90,591,232 B (see measured evidence for sampling). The strongest result is lower retained memory, not a meaningful shift of the request peak; this small sample also saw higher max latency.
+- The suite repeated three sizes, simultaneous 1/2/4 requests, two rounds: 42/42 normal HTTP responses, race/missing/oversized cases recovered, 22/22 normal ASGI shutdowns. This is Linux RSS on synthetic data and remains above 64 MiB; it does not clear formal Windows acceptance, formal-source publication or Render deployment gates.
