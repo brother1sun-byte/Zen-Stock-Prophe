@@ -1,0 +1,83 @@
+name: BC2 isolated Docker review 166fac29
+
+on:
+  pull_request:
+    types: [labeled]
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bc2-docker-review-166fac29
+  cancel-in-progress: false
+
+jobs:
+  docker-review:
+    if: >-
+      github.run_attempt == 1 &&
+      github.event.label.name == 'approved-docker-review' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'codex/bc2-docker-review-166fac29'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout immutable candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 166fac296ab47f69aa8caf5659ed74486a9c319e
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact source SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "SOURCE_SHA=$actual"
+          test "$actual" = 166fac296ab47f69aa8caf5659ed74486a9c319e
+          echo "SOURCE_SHA_MATCH=true"
+          printf 'Source SHA: %s (match)\nRun ID: %s\n' "$actual" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build fixed candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --iidfile "$RUNNER_TEMP/bc2-image-id.txt" -f Dockerfile -t zen-bc2:166fac29 .
+          iid="$(cat "$RUNNER_TEMP/bc2-image-id.txt")"
+          inspected="$(docker image inspect --format '{{.Id}}' zen-bc2:166fac29)"
+          test "$iid" = "$inspected"
+          echo "IMAGE_ID=$iid"
+          printf 'Image ID: %s\n' "$iid" >> "$GITHUB_STEP_SUMMARY"
+      - name: Save and hash image on isolated runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zen-bc2-166fac29.tar"
+          docker save -o "$archive" zen-bc2:166fac29
+          test -s "$archive"
+          size="$(stat -c '%s' "$archive")"
+          checksum="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          echo "SAVE_BYTES=$size"
+          echo "SAVE_SHA256=$checksum"
+          printf 'Docker save bytes: %s\nDocker save SHA-256: %s\nRunner-local temporary archive; not published.\n' "$size" "$checksum" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify isolated offline health
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="bc2-docker-review-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --network none --cap-drop ALL --security-opt no-new-privileges -e PORT=10000 zen-bc2:166fac29
+          net="$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$name")"
+          echo "NETWORK_MODE=$net"
+          test "$net" = none
+          test "$(docker inspect --format '{{.Image}}' "$name")" = "$(cat "$RUNNER_TEMP/bc2-image-id.txt")"
+          for i in $(seq 1 30); do
+            if docker exec "$name" python -c 'import json, urllib.request; r=urllib.request.urlopen("http://127.0.0.1:10000/api/health", timeout=2); d=json.load(r); print(json.dumps({"http":r.status,"liveOrdersEnabled":d.get("liveOrdersEnabled")})); assert r.status==200 and d.get("liveOrdersEnabled") is False'; then
+              echo "HEALTH_PASS=true"
+              printf 'Network: none\nHealth: HTTP 200, liveOrdersEnabled=false\n' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "HEALTH_PASS=false"
+          docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}}' "$name"
+          exit 1
