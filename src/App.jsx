@@ -1669,6 +1669,7 @@ export default function App() {
           </div>
         </div>
         <div className="command-actions">
+          <a className="detail-toggle" href="/abc/daily-plan">ABC 日次計画</a>
           <StatusPill label={status.text} tone={status.tone} />
           <button className="detail-toggle" type="button" onClick={() => setShowDetails((value) => !value)}>
             <Layers3 size={16} />

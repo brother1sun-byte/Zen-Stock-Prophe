@@ -1,0 +1,306 @@
+"""Proposed stateless explicit JSON consumer. No route, I/O or execution rights."""
+import hashlib
+import json
+import math
+import re
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext, ROUND_HALF_EVEN
+from .component_pins import EXPECTED_COMPONENTS
+from .cost_model import amount, calculation_context, MAX_AMOUNT, Fee, Costs
+from .portfolio_risk import (Holding, Cash, FX, Limit, Constraints, Portfolio,
+                             ReturnWindow, ReturnSeries, portfolio_state,
+                             concentration, covariance_risk, AssetIdentity,
+                             Constituent, ETFDisclosure, etf_lookthrough,
+                             SellInstruction, SellAlternative, Scenario,
+                             compare_sell_alternatives)
+from .observed_daily_contract import adapt_observation
+from .research_journal_wire import research_snapshot, journal_snapshot
+
+VERSION = 'ZEN_EXPLICIT_RESEARCH_V1'
+OPERATIONS = frozenset(('observation', 'portfolio_state', 'concentration',
+                        'covariance', 'etf', 'sell', 'research', 'journal'))
+MAX_BODY = 1048576
+
+def object_fields(value, required, optional=()):
+    if type(value) is not dict or not set(required) <= value.keys() or not value.keys() <= set(required) | set(optional):
+        raise ValueError('missing or extra object field')
+    return value
+
+def text(value):
+    if type(value) is not str or not value.strip() or value != value.strip() or len(value) > 256:
+        raise ValueError('bounded nonempty text required')
+    return value
+
+def array(value, maximum):
+    if type(value) is not list or len(value) > maximum:
+        raise ValueError('bounded explicit list required')
+    return value
+
+def utc(value, decision=None):
+    if type(value) is not str:
+        raise ValueError('aware ISO string required')
+    result = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError('aware ISO string required')
+    try:
+        result = result.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError('timestamp outside UTC representable range') from exc
+    if decision is not None and result > decision:
+        raise ValueError('future input rejected')
+    return result
+
+def decimal_input(value, *, maximum=MAX_AMOUNT, signed=False):
+    if value is None:
+        return None
+    pattern = r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]{1,12})?' if signed else r'(?:0|[1-9][0-9]*)(?:\.[0-9]{1,12})?'
+    if type(value) is not str or len(value) > 40 or not re.fullmatch(pattern, value):
+        raise ValueError('bounded nonexponent decimal string required')
+    number = Decimal(value)
+    amount(number.copy_abs(), maximum=maximum)
+    return number
+
+def quantity(value):
+    if value is not None and (type(value) is not int or not 0 <= value <= 1000000000):
+        raise ValueError('bounded whole quantity required')
+    return value
+
+def duplicate_guard(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+def rejected_number(_):
+    raise ValueError('JSON fractional/nonfinite number rejected; explicit decimal strings required')
+
+def parsed_float(value):
+    result = float(value)
+    if not math.isfinite(result): raise ValueError('nonfinite parsed number')
+    return result
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest().upper()
+
+def metadata(value, decision):
+    object_fields(value, ('value', 'status', 'reason', 'asOf', 'source', 'evidenceIds'))
+    text(value['status'])
+    if value['reason'] is not None: text(value['reason'])
+    if value['source'] is not None: text(value['source'])
+    if value['asOf'] is not None: utc(value['asOf'], decision)
+    for item in array(value['evidenceIds'], 64): text(item)
+    return value
+
+def decode_portfolio(value, decision):
+    object_fields(value, ('asOf', 'baseCurrency', 'holdings', 'cash', 'fx', 'constraints', 'cashWeight', 'metadata'))
+    asof = utc(value['asOf'], decision)
+    metadata(value['metadata'], decision)
+    holdings = []
+    for h in array(value['holdings'], 64):
+        object_fields(h, ('asset', 'sector', 'currency', 'market', 'asOf', 'quantity', 'price', 'weight', 'remainingRisk', 'observationStatus'))
+        holdings.append(Holding(*(text(h[k]) for k in ('asset', 'sector', 'currency', 'market')), utc(h['asOf'], decision), quantity(h['quantity']), decimal_input(h['price']), decimal_input(h['weight'], maximum=Decimal(1)), decimal_input(h['remainingRisk']), text(h['observationStatus'])))
+    cash = []
+    for c in array(value['cash'], 64):
+        object_fields(c, ('currency', 'amount', 'asOf'))
+        cash.append(Cash(text(c['currency']), decimal_input(c['amount']), utc(c['asOf'], decision)))
+    fx = []
+    for f in array(value['fx'], 64):
+        object_fields(f, ('currency', 'baseCurrency', 'rate', 'asOf'))
+        fx.append(FX(text(f['currency']), text(f['baseCurrency']), decimal_input(f['rate']), utc(f['asOf'], decision)))
+    c = object_fields(value['constraints'], ('totalRisk', 'cashReserve', 'assets', 'sectors', 'currencies'))
+    def limits(rows):
+        result = []
+        for row in array(rows, 64):
+            object_fields(row, ('key', 'maximum'))
+            result.append(Limit(text(row['key']), decimal_input(row['maximum'])))
+        return tuple(result)
+    constraints = Constraints(decimal_input(c['totalRisk']), decimal_input(c['cashReserve']), *(limits(c[k]) for k in ('assets', 'sectors', 'currencies')))
+    return Portfolio(asof, text(value['baseCurrency']), tuple(holdings), tuple(cash), tuple(fx), constraints, decimal_input(value['cashWeight'], maximum=Decimal(1)), decision)
+
+def decode_returns(rows, decision):
+    result = []
+    total = 0
+    for series in array(rows, 64):
+        object_fields(series, ('asset', 'baseCurrency', 'kind', 'windows'))
+        windows = []
+        for window in array(series['windows'], 512):
+            total += 1
+            if total > 512: raise ValueError('total return windows bounded at 512')
+            object_fields(window, ('start', 'end', 'value'))
+            windows.append(ReturnWindow(utc(window['start'], decision), utc(window['end'], decision), decimal_input(window['value'], maximum=Decimal(1), signed=True)))
+        result.append(ReturnSeries(text(series['asset']), text(series['baseCurrency']), text(series['kind']), tuple(windows)))
+    return tuple(result)
+
+def decode_etf(snapshot, decision):
+    identities = []
+    for item in array(snapshot['identities'], 64):
+        object_fields(item, ('asset', 'kind'))
+        identities.append(AssetIdentity(text(item['asset']), text(item['kind'])))
+    disclosures = []
+    total = 0
+    for item in array(snapshot['disclosures'], 64):
+        object_fields(item, ('etf', 'asOf', 'publishedAt', 'source', 'complete', 'constituents'))
+        if type(item['complete']) is not bool: raise ValueError('strict complete boolean required')
+        leaves = []
+        for leaf in array(item['constituents'], 512):
+            total += 1
+            if total > 512: raise ValueError('total constituents bounded at 512')
+            object_fields(leaf, ('asset', 'sector', 'currency', 'market', 'kind', 'weight'))
+            leaves.append(Constituent(*(text(leaf[k]) for k in ('asset', 'sector', 'currency', 'market', 'kind')), decimal_input(leaf['weight'], maximum=Decimal(1))))
+        disclosures.append(ETFDisclosure(text(item['etf']), utc(item['asOf'], decision), utc(item['publishedAt'], decision), text(item['source']), item['complete'], tuple(leaves)))
+    return tuple(identities), tuple(disclosures)
+
+def decode_costs(value):
+    if value is None: return None
+    object_fields(value, ('buy', 'sell', 'fullSpreadBps', 'slippageBps', 'tick', 'cashQuantum', 'lot'))
+    def fee_input(row):
+        if row is None: return None
+        object_fields(row, ('fixed', 'minimum', 'bps'))
+        values = tuple(decimal_input(row[k]) for k in ('fixed', 'minimum', 'bps'))
+        return None if any(v is None for v in values) else Fee(*values)
+    buy, sell = fee_input(value['buy']), fee_input(value['sell'])
+    numbers = tuple(decimal_input(value[k]) for k in ('fullSpreadBps', 'slippageBps', 'tick', 'cashQuantum'))
+    lot = quantity(value['lot'])
+    if lot is not None and lot == 0: raise ValueError('positive whole lot required')
+    # Explicit null dependency stays unknown; zero is never supplied for it.
+    if buy is None or sell is None or any(v is None for v in numbers) or lot is None: return None
+    return Costs(buy, sell, *numbers, lot)
+
+def decode_sells(snapshot, decision):
+    alternatives = []
+    for item in array(snapshot['alternatives'], 32):
+        object_fields(item, ('name', 'sells'))
+        sells = []
+        for sell in array(item['sells'], 64):
+            object_fields(sell, ('asset', 'quantity', 'asOf', 'costs', 'liquidityQuantity'))
+            count = quantity(sell['quantity'])
+            if count is None: raise ValueError('caller explicit sell quantity required')
+            sells.append(SellInstruction(text(sell['asset']), count, utc(sell['asOf'], decision), decode_costs(sell['costs']), quantity(sell['liquidityQuantity'])))
+        alternatives.append(SellAlternative(text(item['name']), tuple(sells)))
+    s = object_fields(snapshot['scenario'], ('markets', 'start', 'end', 'shock', 'cashTreatment', 'feeBase', 'residualRiskBase'))
+    scenario = Scenario(tuple(text(m) for m in array(s['markets'], 64)), utc(s['start'], decision), utc(s['end']), decimal_input(s['shock'], maximum=Decimal(1), signed=True), text(s['cashTreatment']), decimal_input(s['feeBase']), decimal_input(s['residualRiskBase']))
+    # Scenario end is an explicitly future what-if horizon, never an observed input.
+    return tuple(alternatives), scenario
+
+def encode(value, *, observed_floats=False):
+    """Finite exact output; no display rounding and no float reinterpretation."""
+    if type(value) is Decimal:
+        if not value.is_finite(): raise ValueError('nonfinite output')
+        return format(value, 'f')
+    if type(value) is datetime:
+        if value.tzinfo is None or value.utcoffset() is None: raise ValueError('naive output')
+        return value.astimezone(timezone.utc).isoformat()
+    if type(value) is float and observed_floats and math.isfinite(value): return value
+    if type(value) in (str, int, bool) or value is None: return value
+    if type(value) in (tuple, list): return [encode(v, observed_floats=observed_floats) for v in value]
+    if type(value) is dict:
+        if any(type(k) is not str for k in value): raise ValueError('string output keys required')
+        return {k: encode(v, observed_floats=observed_floats) for k, v in value.items()}
+    raise ValueError('unsupported output type')
+
+def display_money(value):
+    if type(value) is not Decimal or not value.is_finite(): raise ValueError('finite calculated Decimal required')
+    with localcontext(calculation_context()):
+        return format(value.quantize(Decimal('0.01'), rounding=ROUND_HALF_EVEN), 'f')
+
+MAX_JSON_DEPTH = 32
+MAX_JSON_NODES = 65536
+
+def bounded_json_structure(raw):
+    """Bound structural work before json.loads or recursive canonicalization."""
+    depth = nodes = 0
+    quoted = escaped = scalar = False
+    for char in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == 92:
+                escaped = True
+            elif char == 34:
+                quoted = False
+            continue
+        if char == 34:
+            quoted = True; scalar = False; nodes += 1
+        elif char in (123, 91):
+            depth += 1; nodes += 1; scalar = False
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError('JSON nesting exceeds 32')
+        elif char in (125, 93):
+            depth -= 1; scalar = False
+            if depth < 0:
+                raise ValueError('unbalanced JSON containers')
+        elif char in (32, 9, 10, 13, 44, 58):
+            scalar = False
+        elif not scalar:
+            scalar = True; nodes += 1
+        if nodes > MAX_JSON_NODES:
+            raise ValueError('JSON structural work exceeds 65536')
+    if quoted or depth:
+        raise ValueError('unterminated JSON structure')
+
+def consume(raw_body, *, now):
+    """Caller must supply actual decision reference time; no ambient clock/I/O."""
+    if type(raw_body) is not bytes or not 0 < len(raw_body) <= MAX_BODY: raise ValueError('bounded raw UTF8 bytes required')
+    if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None: raise ValueError('aware current reference time required')
+    try:
+        now = now.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError('reference time outside UTC representable range') from exc
+    bounded_json_structure(raw_body)
+    try:
+        request = json.loads(raw_body.decode('utf-8'), object_pairs_hook=duplicate_guard, parse_float=parsed_float, parse_constant=rejected_number)
+    except (UnicodeError, RecursionError) as exc:
+        raise ValueError('invalid bounded UTF8 JSON') from exc
+    object_fields(request, ('version', 'requestId', 'operation', 'decisionAt', 'snapshotHash', 'components', 'snapshot'))
+    if request['version'] != VERSION or type(request['version']) is not str: raise ValueError('unsupported version')
+    request_id = text(request['requestId'])
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', request_id): raise ValueError('invalid requestId')
+    operation = request['operation']
+    if type(operation) is not str or operation not in OPERATIONS: raise ValueError('unsupported operation')
+    decision = utc(request['decisionAt'], now)
+    object_fields(request['components'], tuple(EXPECTED_COMPONENTS))
+    if request['components'] != EXPECTED_COMPONENTS: raise ValueError('component source identity mismatch')
+    snapshot = request['snapshot']
+    if type(snapshot) is not dict: raise ValueError('snapshot object required')
+    if type(request['snapshotHash']) is not str or not re.fullmatch(r'[A-F0-9]{64}', request['snapshotHash']) or request['snapshotHash'] != digest(snapshot): raise ValueError('snapshot identity mismatch')
+    if operation == 'observation':
+        object_fields(snapshot, ('payload', 'observationId', 'publishedGeneration', 'metadata'))
+        meta = metadata(snapshot['metadata'], decision)
+        # A remains an observation namespace; never decode its OHLC as B money.
+        result = adapt_observation(snapshot['payload'], observation_id=snapshot['observationId'], decision_at=decision.isoformat(), published_generation=snapshot['publishedGeneration'])
+    elif operation in ('portfolio_state', 'concentration', 'covariance'):
+        object_fields(snapshot, ('portfolio',), ('returns', 'cashAssumption') if operation == 'covariance' else ())
+        if operation == 'covariance': object_fields(snapshot, ('portfolio', 'returns', 'cashAssumption'))
+        p = decode_portfolio(snapshot['portfolio'], decision)
+        meta = snapshot['portfolio']['metadata']
+        if operation == 'portfolio_state': result = portfolio_state(p)
+        elif operation == 'concentration': result = concentration(p)
+        else: result = covariance_risk(p, decode_returns(snapshot['returns'], decision), cash_assumption=text(snapshot['cashAssumption']))
+    elif operation in ('etf', 'sell') and set(snapshot) != {'metadata'}:
+        fields = ('portfolio', 'identities', 'disclosures') if operation == 'etf' else ('portfolio', 'alternatives', 'scenario', 'riskAssumption')
+        object_fields(snapshot, fields)
+        p = decode_portfolio(snapshot['portfolio'], decision)
+        meta = snapshot['portfolio']['metadata']
+        if operation == 'etf':
+            identities, disclosures = decode_etf(snapshot, decision)
+            result = etf_lookthrough(p, identities, disclosures)
+        else:
+            alternatives, scenario = decode_sells(snapshot, decision)
+            result = compare_sell_alternatives(p, alternatives, scenario=scenario, risk_assumption=text(snapshot['riskAssumption']))
+    elif operation in ('research', 'journal') and set(snapshot) != {'metadata'}:
+        meta = metadata(snapshot.get('metadata'), decision)
+        result = research_snapshot(snapshot, decision, decode_costs) if operation == 'research' else journal_snapshot(snapshot, decision)
+    else:
+        object_fields(snapshot, ('metadata',))
+        meta = metadata(snapshot['metadata'], decision)
+        result = dict(status='UNKNOWN', reason='UNSUPPORTED_OPERATION_DEPENDENCY', value=None)
+    return encode(dict(version=VERSION, requestId=request_id, operation=operation, decisionAt=decision,
+                       snapshotHash=request['snapshotHash'], rawBodyHash=hashlib.sha256(raw_body).hexdigest().upper(),
+                       components=request['components'], authority='USER_ASSERTED', sourceContract='PROPOSED_NOT_OWNER_ADOPTED',
+                       metadata=meta, inputSnapshot=snapshot, result=result, observationNumericBasis='OBSERVED_PARSED_FLOAT_ONLY' if operation == 'observation' else None,
+                       ordersAuthorized=False, executableQuantity=None), observed_floats=operation == 'observation')

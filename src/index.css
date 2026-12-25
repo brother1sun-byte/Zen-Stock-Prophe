@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700&display=swap');
-
 :root {
   color-scheme: dark;
   --bg: #080b10;
@@ -21,6 +19,22 @@
   --radius: 8px;
   --radius-sm: 6px;
 }
+
+.abc-plan-page {
+  width: min(100%, 860px);
+  margin: 0 auto;
+  padding: 24px 18px;
+}
+.abc-plan-page > a { color: var(--blue); }
+.abc-plan-page h1 { margin: 20px 0 12px; }
+.abc-plan-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.abc-plan-controls p, .abc-plan-card dd { overflow-wrap: anywhere; }
+.abc-plan-card { margin-top: 18px; padding: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.abc-plan-card h2 { font-size: 18px; }
+.abc-plan-card dl { margin-bottom: 0; }
+.abc-plan-card dl div { display: grid; grid-template-columns: minmax(7em, 1fr) 2fr; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+.abc-plan-card dt { color: var(--muted); }
+.abc-plan-card dd { margin: 0; min-width: 0; }
 
 .zen-loop-desk {
   display: grid;

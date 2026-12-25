@@ -11,8 +11,6 @@ import email.utils
 import math
 from typing import Any, Callable
 
-import pandas as pd
-
 
 def safe_float(value: Any, default: float = 0.0) -> float:
     try:
@@ -97,10 +95,13 @@ def build_daytrade_quote_context(
 
 
 def _calendar_values(calendar: Any) -> list[Any]:
-    if isinstance(calendar, pd.DataFrame) and not calendar.empty:
-        return calendar.values.flatten().tolist()
     if isinstance(calendar, dict):
         return list(calendar.values())
+    if calendar is None:
+        return []
+    import pandas as pd
+    if isinstance(calendar, pd.DataFrame) and not calendar.empty:
+        return calendar.values.flatten().tolist()
     return []
 
 

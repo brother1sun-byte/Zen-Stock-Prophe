@@ -1,0 +1,67 @@
+--- a/package-tdnet_index_data.py.bytes
++++ b/package-tdnet_index_data.py.bytes
+@@ -99,11 +99,34 @@
+         cursor -= dt.timedelta(days=1)
+     return result
+ 
++# Exact grammar of the existing TDnet numeric date/time formats. Constructing
++# date/datetime validates ranges without a lazy _strptime import.
++_DATE_COMPACT = re.compile(r"(\d{4})(1[0-2]|0[1-9]|[1-9])(3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])")
++_PUBLISHED_TIME = {
++    sep: re.compile(
++        fr"(\d{{4}}){sep}(1[0-2]|0[1-9]|[1-9]){sep}"
++        r"(3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])\s+"
++        r"(2[0-3]|[0-1]\d|\d):([0-5]\d|\d)"
++    )
++    for sep in ("-", "/")
++}
++
++
++def _index_date(raw):
++    match = _DATE_COMPACT.fullmatch(raw)
++    if match is None:
++        raise ValueError("TDnet index date format")
++    return dt.date(*map(int, match.groups()))
++
++
+ def parse_time(value, day):
+     text = str(value or "").strip()
+-    for pattern, raw in (("%Y-%m-%d %H:%M", f"{day} {text}"), ("%Y/%m/%d %H:%M", text)):
++    for sep, raw in (("-", f"{day} {text}"), ("/", text)):
++        match = _PUBLISHED_TIME[sep].fullmatch(raw)
++        if match is None:
++            continue
+         try:
+-            return dt.datetime.strptime(raw, pattern).replace(tzinfo=JST).isoformat(timespec="seconds")
++            return dt.datetime(*map(int, match.groups()), tzinfo=JST).isoformat(timespec="seconds")
+         except ValueError:
+             pass
+     return day
+--- a/package-news_input_capture.py.bytes
++++ b/package-news_input_capture.py.bytes
+@@ -176,7 +176,7 @@
+                 match = re.fullmatch(r'/inbs/I_list_(\d{3})_(\d{8})\.html', urlsplit(url).path)
+                 if not match or len(raw) > TDNET_BYTES:
+                     raise ValueError('original TDnet page boundary')
+-                day = dt.datetime.strptime(match[2], '%Y%m%d').date()
++                day = index._index_date(match[2])
+                 position = (day, int(match[1]))
+                 if day not in dates or position in page_ids:
+                     raise ValueError('duplicate or out-of-scope TDnet page')
+--- a/test_news_connections_fixed.py
++++ b/test_news_connections_fixed.py
+@@ -284,7 +284,13 @@
+     # A complete tenth object retains all required fields and adds a duplicate.
+     retained['news-full'] = value[:-2] + b',"title":"duplicate"}]'
+     request['artifacts'] = f['descriptors'](retained)
+-    f['rejects'](lambda: joined(c, request, retained), 'duplicate JSON key')
++    try:
++        joined(c, request, retained)
++    except ValueError as error:
++        # Keep the parser's stable duplicate-key rejection, not any ValueError.
++        f['expect'](str(error) == 'duplicate key', 'wrong duplicate-key rejection: ' + str(error))
++    else:
++        raise AssertionError('expected duplicate-key rejection')
+     request, retained = fixture(c)
+     edit(c, request, retained, 'news-capture',
+          lambda v: v['origins'][0].update(index=True))

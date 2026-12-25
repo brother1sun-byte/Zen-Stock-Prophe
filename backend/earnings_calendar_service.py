@@ -15,7 +15,10 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-import requests
+if __package__:
+    from . import research_http as requests
+else:
+    import research_http as requests
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_MANUAL_EARNINGS_PATH = ROOT_DIR / "src" / "data" / "manualEarningsCalendar.json"

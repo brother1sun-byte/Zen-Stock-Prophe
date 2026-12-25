@@ -20,16 +20,17 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
-import numpy as np
-import pandas as pd
-import requests
-import yfinance as yf
+if __package__:
+    from . import research_http as requests
+else:
+    import research_http as requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -38,26 +39,15 @@ ROOT_DIR = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+if __package__:
+    from .abc_daily_plan import abc_daily_plan as read_abc_daily_plan
+else:
+    from abc_daily_plan import abc_daily_plan as read_abc_daily_plan
+
 try:
     from alert_engine import build_watchlist_alert_report
 except Exception:  # pragma: no cover - optional integration
     build_watchlist_alert_report = None
-
-try:
-    from daily_digest import build_daily_digest
-except Exception:  # pragma: no cover - optional integration
-    build_daily_digest = None
-
-try:
-    from advanced_analysis import build_advanced_report
-except Exception:  # pragma: no cover - optional integration
-    build_advanced_report = None
-
-try:
-    from daytrade_analysis import INTERVAL_PERIODS, build_daytrade_analysis
-except Exception:  # pragma: no cover - optional integration
-    INTERVAL_PERIODS = {"1m": "7d", "5m": "60d", "15m": "60d", "1d": "1y"}
-    build_daytrade_analysis = None
 
 try:
     from daytrade_routine import build_commute_daytrade_routine
@@ -65,14 +55,70 @@ except Exception:  # pragma: no cover - optional integration
     build_commute_daytrade_routine = None
 
 try:
-    from preopen_scoring import build_preopen_report
-except Exception:  # pragma: no cover - optional integration
-    build_preopen_report = None
-
-try:
     import jquants_bridge
 except Exception:  # pragma: no cover - optional integration
     jquants_bridge = None
+
+_DEFERRED = {
+    "np": ("numpy", None),
+    "pd": ("pandas", None),
+    "yf": ("yfinance", None),
+    "build_daily_digest": ("daily_digest", "build_daily_digest"),
+    "build_advanced_report": ("advanced_analysis", "build_advanced_report"),
+    "build_daytrade_analysis": ("daytrade_analysis", "build_daytrade_analysis"),
+    "INTERVAL_PERIODS": ("daytrade_analysis", "INTERVAL_PERIODS"),
+    "build_preopen_report": ("preopen_scoring", "build_preopen_report"),
+}
+_FALLBACK_INTERVAL_PERIODS = {"1m": "7d", "5m": "60d", "15m": "60d", "1d": "1y"}
+
+
+def _import_feature(name):
+    # Ordinary import statements are also visible to static bundlers.
+    if name == "numpy":
+        import numpy
+        return numpy
+    if name == "pandas":
+        import pandas
+        return pandas
+    if name == "yfinance":
+        import yfinance
+        return yfinance
+    if name == "daily_digest":
+        import daily_digest
+        return daily_digest
+    if name == "advanced_analysis":
+        import advanced_analysis
+        return advanced_analysis
+    if name == "daytrade_analysis":
+        import daytrade_analysis
+        return daytrade_analysis
+    if name == "preopen_scoring":
+        import preopen_scoring
+        return preopen_scoring
+    raise ValueError(name)
+
+
+@lru_cache(maxsize=len(_DEFERRED))
+def _load_deferred(name):
+    module_name, attr = _DEFERRED[name]
+    if attr is None:
+        return _import_feature(module_name)
+    try:
+        return getattr(_import_feature(module_name), attr)
+    except Exception:  # Optional integration: preserve existing fallback.
+        return _FALLBACK_INTERVAL_PERIODS if name == "INTERVAL_PERIODS" else None
+
+
+def __getattr__(name):
+    if name not in _DEFERRED:
+        raise AttributeError(name)
+    return _load_deferred(name)
+
+
+def _integration(name):
+    # Respect explicit overrides used by caller tests and operational adapters.
+    return globals()[name] if name in globals() else __getattr__(name)
+
 
 from analysis_api_service import build_advanced_analysis_response, build_preopen_analysis_response
 from daytrade_context_service import (
@@ -261,6 +307,8 @@ SCREENING_PROGRESS = {"status": "idle", "message": "Idle", "progress": 0, "total
 
 
 def _normalize_jpx_code(value: Any) -> str:
+    np = _integration("np")
+    pd = _integration("pd")
     if pd.isna(value):
         return ""
     if isinstance(value, (int, np.integer)):
@@ -278,6 +326,7 @@ def normalize_candidate_score(raw_score: float) -> int:
 
 
 def load_market_universe() -> dict[str, dict[str, Any]]:
+    pd = _integration("pd")
     sources = [source for source in (JPX_UNIVERSE_PATH, JPX_LISTED_ISSUES_URL, JPX_UPDATED_ISSUES_URL) if source]
     frame = None
     for source in sources:
@@ -317,6 +366,7 @@ def load_market_universe() -> dict[str, dict[str, Any]]:
 
 
 def _history_from_download(downloaded: pd.DataFrame | None, ticker: str) -> pd.DataFrame | None:
+    pd = _integration("pd")
     if downloaded is None or downloaded.empty:
         return None
     try:
@@ -335,6 +385,7 @@ def _history_from_download(downloaded: pd.DataFrame | None, ticker: str) -> pd.D
 
 
 def _history_from_yahoo_chart(ticker: str) -> pd.DataFrame | None:
+    pd = _integration("pd")
     try:
         response = requests.get(
             f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
@@ -371,6 +422,7 @@ def _history_from_yahoo_chart(ticker: str) -> pd.DataFrame | None:
 
 
 def _candidate_from_history(ticker: str, info: dict[str, Any], hist: pd.DataFrame | None) -> dict[str, Any] | None:
+    np = _integration("np")
     hist = clean_price_history(hist)
     if hist is None or hist.empty or len(hist) < 30:
         return None
@@ -545,6 +597,7 @@ def _data_source_flags(source: Any = None, data_quality: dict[str, Any] | None =
 
 
 def _moving_average(values: list[float], period: int, offset: int = 0) -> float | None:
+    np = _integration("np")
     end = len(values) - offset
     start = end - period
     if start < 0 or end <= 0:
@@ -726,6 +779,7 @@ def _market_item_from_history(
     quality: dict[str, Any] | None = None,
     preopen_report: Any = _MISSING,
 ) -> dict[str, Any] | None:
+    np = _integration("np")
     hist = clean_price_history(hist)
     if hist is None or hist.empty or len(hist) < 2:
         return None
@@ -1793,6 +1847,7 @@ def _rank_market_items(items: list[dict[str, Any]], kind: str) -> list[dict[str,
 
 
 def _market_relative_context(item: dict[str, Any], universe_items: list[dict[str, Any]]) -> dict[str, Any]:
+    np = _integration("np")
     changes = [_finite(candidate.get("changePct")) for candidate in universe_items if candidate.get("changePct") is not None]
     if not changes:
         return {"available": False, "tone": "UNKNOWN", "summary": "市場全体の状況を取得できません。"}
@@ -2340,6 +2395,7 @@ def _attach_advanced_cross_engine_checks(
     limit: int = 3,
     budget_jpy: int = DEFAULT_INTRADAY_BUDGET_JPY,
 ) -> list[dict[str, Any]]:
+    build_advanced_report = _integration("build_advanced_report")
     if not items or limit <= 0 or build_advanced_report is None:
         return items
     try:
@@ -2657,6 +2713,7 @@ def _hydrate_market_search_prices(
     entries: list[tuple[str, dict[str, Any]]],
     snapshot_items: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    yf = _integration("yf")
     missing = [
         ticker
         for ticker, _ in entries
@@ -2779,6 +2836,7 @@ def _finite(value: Any, default: float = 0.0) -> float:
 
 
 def _json_safe(value: Any) -> Any:
+    np = _integration("np")
     if isinstance(value, dict):
         return {key: _json_safe(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -2791,6 +2849,7 @@ def _json_safe(value: Any) -> Any:
 
 
 def _calc_rsi_window(prices: list[float], period: int = 14) -> float:
+    np = _integration("np")
     if len(prices) <= period:
         return 50.0
     deltas = np.diff(prices[-(period + 1):])
@@ -2885,6 +2944,7 @@ def estimate_next_day_backtest(
     highs: list[float] | None = None,
     lows: list[float] | None = None,
 ) -> dict[str, Any]:
+    np = _integration("np")
     if len(prices) < 35:
         return _empty_next_day_backtest()
     current = prices[-1]
@@ -2970,6 +3030,7 @@ def build_candidate_quality(
     accum_ok: bool = False,
     data_quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    np = _integration("np")
     current = prices[-1] if prices else 0
     mom5 = (current / prices[-6] - 1) * 100 if len(prices) >= 6 and prices[-6] else 0
     mom20 = (current / prices[-21] - 1) * 100 if len(prices) >= 21 and prices[-21] else 0
@@ -3101,6 +3162,7 @@ def preopen_for_ticker(
     hist: pd.DataFrame | None = None,
     optional_feeds: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    build_preopen_report = _integration("build_preopen_report")
     if build_preopen_report is None:
         return None
     source_hist = hist if hist is not None else get_stock_data(ticker, period="6mo", interval="1d")
@@ -3138,6 +3200,7 @@ def _stooq_symbol(ticker: str) -> str | None:
 
 
 def _history_from_stooq(ticker: str) -> pd.DataFrame | None:
+    pd = _integration("pd")
     if not STOOQ_API_KEY:
         return None
     symbol = _stooq_symbol(ticker)
@@ -3171,6 +3234,7 @@ def _history_from_stooq(ticker: str) -> pd.DataFrame | None:
 
 
 def get_stock_data(ticker: str, period: str = "6mo", interval: str = "1d") -> pd.DataFrame | None:
+    yf = _integration("yf")
     cache_key = (ticker, period, interval)
 
     while True:
@@ -3275,6 +3339,7 @@ def _statement_material_item(packet: dict[str, Any] | None) -> dict[str, Any] | 
 
 
 def material_events_for_ticker(ticker: str, company_name: str = "", *, include_jquants: bool = False) -> dict[str, Any]:
+    yf = _integration("yf")
     research_packet = jquants_bridge.research_packet if include_jquants and jquants_bridge is not None else None
     return build_material_events_for_ticker(
         ticker,
@@ -3304,6 +3369,7 @@ def _round_review_price(price: float) -> float:
 
 
 def _average_true_range(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
+    np = _integration("np")
     if len(closes) < 2:
         return max(closes[-1] * 0.025, 1) if closes else 1
     true_ranges = []
@@ -3360,6 +3426,7 @@ def build_exit_plan(
     hist: pd.DataFrame | None,
     market_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    np = _integration("np")
     market_context = market_context or _portfolio_market_context()
     frame = clean_price_history(hist)
     closes = [_finite(value) for value in (frame["Close"].tolist() if frame is not None and not frame.empty else [])]
@@ -3470,6 +3537,7 @@ def build_exit_plan(
     }
 
 def build_history_context(hist: pd.DataFrame | None, material: dict[str, Any] | None = None) -> dict[str, Any]:
+    np = _integration("np")
     material = material or {}
     news_payload = {
         "count": len(material.get("items") or []),
@@ -3544,6 +3612,7 @@ def build_history_context(hist: pd.DataFrame | None, material: dict[str, Any] | 
 
 
 def _synthetic_history(ticker: str) -> pd.DataFrame:
+    pd = _integration("pd")
     base = 3048 if ticker == "6503.T" else 2700 if ticker == "4980.T" else 2000
     dates = pd.date_range(end=dt.date.today(), periods=90, freq="B")
     rows = []
@@ -3817,6 +3886,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Zen Stock Prophet Pro", version="1.2.0", lifespan=lifespan)
+app.add_api_route("/api/abc/daily-plan", read_abc_daily_plan, methods=["GET"])
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_CORS_ORIGINS,
@@ -3990,6 +4060,7 @@ def ai_fund_desk(
 
 @app.get("/api/stock/{ticker}")
 def get_stock_detail(ticker: str) -> dict[str, Any]:
+    build_advanced_report = _integration("build_advanced_report")
     ticker = validate_market_ticker(ticker)
     info = STOCKS.get(ticker) or FALLBACK_CANDIDATE_POOL.get(ticker) or {"name": ticker, "emoji": "STK"}
     hist = get_stock_data(ticker, period="1y", interval="1d")
@@ -4120,6 +4191,7 @@ def get_preopen_analysis(ticker: str) -> dict[str, Any]:
 
 @app.get("/api/analysis/advanced/{ticker}")
 def get_advanced_analysis(ticker: str) -> dict[str, Any]:
+    build_advanced_report = _integration("build_advanced_report")
     ticker = validate_market_ticker(ticker)
     return build_advanced_analysis_response(
         ticker=ticker,
@@ -4163,6 +4235,7 @@ def screen_progress() -> dict[str, Any]:
 
 @app.post("/api/screen")
 def run_screen() -> dict[str, Any]:
+    yf = _integration("yf")
     market_status = tokyo_market_status()
     universe = load_market_universe()
     items = list(universe.items())
@@ -4396,9 +4469,24 @@ def ai_learn() -> dict[str, Any]:
 
 
 @app.get("/api/daytrade/plan")
-def get_daytrade_plan() -> dict[str, Any]:
+def get_daytrade_plan():
     from daytrade_engine import plan
-    return plan()
+
+    # No ABC configuration: preserve the existing simulator response during rollout.
+    if not os.getenv("ZEN_ABC_HANDOFF_FILE"):
+        return plan()
+    response = read_abc_daily_plan()
+    if response.status_code != 200:
+        # Never mask missing or broken configured ABC input with a simulator plan.
+        return response
+    published = json.loads(response.body)
+    projection = published.pop("plan")
+    abc_plan = projection["plan"]
+    return JSONResponse(
+        {**plan(), "plan": abc_plan,
+         "abc": {**published, **{key: value for key, value in projection.items() if key != "plan"}}},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _ranking_aligned_daytrade_signal_payload(kind: str = "surge") -> dict[str, Any]:
@@ -4518,6 +4606,7 @@ def _news_item_from_yfinance(raw: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _fetch_daytrade_quote_context(ticker: str) -> dict[str, Any]:
+    yf = _integration("yf")
     cache_key = f"quote:{ticker}"
     cached = _daytrade_cache_get(cache_key)
     if cached is not None:
@@ -4527,6 +4616,7 @@ def _fetch_daytrade_quote_context(ticker: str) -> dict[str, Any]:
 
 
 def _fetch_daytrade_event_context(ticker: str) -> dict[str, Any]:
+    yf = _integration("yf")
     cache_key = f"events:{ticker}"
     cached = _daytrade_cache_get(cache_key)
     if cached is not None:
@@ -4574,6 +4664,8 @@ def _fetch_daytrade_contexts(ticker: str, timeout_sec: float | None = None) -> t
 
 @app.get("/api/daytrade/analysis/{ticker}")
 def get_daytrade_analysis(ticker: str, interval: str = Query("5m", pattern="^(1m|5m|15m|1d)$")) -> dict[str, Any]:
+    INTERVAL_PERIODS = _integration("INTERVAL_PERIODS")
+    build_daytrade_analysis = _integration("build_daytrade_analysis")
     ticker = validate_market_ticker(ticker)
     if build_daytrade_analysis is None:
         raise HTTPException(status_code=503, detail="Daytrade analysis engine unavailable")

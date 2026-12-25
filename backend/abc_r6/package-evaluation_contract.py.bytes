@@ -1,0 +1,156 @@
+"""Pure chronology and trial disclosure. No optimization or independent-performance claim."""
+from dataclasses import dataclass, asdict
+from .research_engine import integer, text, canonical, prefix_hash, run, Evidence, Strategy
+import hashlib
+
+
+@dataclass(frozen=True)
+class Window:
+    role: str
+    start: int
+    end: int
+
+    def __post_init__(self):
+        if self.role not in ('development', 'tuning', 'evaluation'):
+            raise ValueError('explicit role required')
+        integer(self.start); integer(self.end, positive=True)
+        if self.start >= self.end: raise ValueError('half-open nonempty window required')
+
+
+@dataclass(frozen=True)
+class Split:
+    development: Window
+    tuning: Window
+    evaluation: Window
+    label_horizon: int
+
+    def __post_init__(self):
+        integer(self.label_horizon)
+        for role in ('development', 'tuning', 'evaluation'):
+            if type(getattr(self, role)) is not Window or getattr(self, role).role != role:
+                raise ValueError('role mixup forbidden')
+        if not (self.development.end + self.label_horizon <= self.tuning.start and
+                self.tuning.end + self.label_horizon <= self.evaluation.start):
+            raise ValueError('overlap or label leakage')
+
+
+def walk_forward(folds):
+    if type(folds) is not tuple or not folds or any(type(f) is not Split for f in folds):
+        raise ValueError('immutable explicit splits required')
+    for prev, cur in zip(folds, folds[1:]):
+        if prev.evaluation.end > cur.evaluation.start or prev.development.start > cur.development.start:
+            raise ValueError('overlapping tests or reversed walk forward')
+    return {'folds': [{k: vars(getattr(f, k)) for k in ('development', 'tuning', 'evaluation')} |
+                     {'labelHorizon': f.label_horizon} for f in folds], 'independentPerformanceAccepted': False}
+
+
+def bind_trial(*, split, role, start, end, snapshot_hash, strategy_hash, trial_count, trial_id,
+               cost_sensitivity, population_status, cost_hash=None):
+    if type(split) is not Split or role != 'evaluation' or (start, end) != (split.evaluation.start, split.evaluation.end):
+        raise ValueError('research score must bind held-out evaluation range; no tuning mix')
+    integer(trial_count, positive=True); text(trial_id); text(population_status)
+    for value in (snapshot_hash, strategy_hash):
+        if type(value) is not str or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+            raise ValueError('exact source hashes required')
+    if cost_hash is not None and (type(cost_hash) is not str or len(cost_hash) != 64 or any(c not in '0123456789abcdef' for c in cost_hash)):
+        raise ValueError('exact cost parameter hash required')
+    if type(cost_sensitivity) is not tuple or not cost_sensitivity or any(type(x) is not str or not x.strip() for x in cost_sensitivity):
+        raise ValueError('explicit cost scenario versions required')
+    packet = {'schema': 'zen.research-trial/2-draft', 'trialId': trial_id, 'trialCount': trial_count,
+              'snapshotHash': snapshot_hash, 'strategyHash': strategy_hash, 'role': role, 'range': [start, end],
+              'costHash': cost_hash,
+              'split': walk_forward((split,)), 'costScenarios': cost_sensitivity, 'populationStatus': population_status,
+              'performanceAccepted': False, 'regimeAnalysis': None, 'regimeReason': 'NO_BOUND_REGIME_LABELS'}
+    return packet | {'packetHash': hashlib.sha256(canonical(packet).encode()).hexdigest()}
+
+
+def strategy_hash(strategy):
+    if type(strategy) is not Strategy: raise ValueError('registered immutable strategy required')
+    return hashlib.sha256(canonical(vars(strategy)).encode()).hexdigest()
+
+
+def cost_hash(costs):
+    from .cost_model import Costs
+    if type(costs) is not Costs: raise ValueError('typed fixed cost required')
+    return hashlib.sha256(canonical(asdict(costs)).encode()).hexdigest()
+
+
+def execute_trial(evidence, strategy, costs, *, split, packet, initial_cash, limits, **controls):
+    """Bind an evaluation packet to the actual run; independent acceptance stays false.
+
+    Hashes and caller trial totals disclose supplied content, not external
+    registration, tuning honesty, historical population or performance proof.
+    """
+    if type(evidence) is not Evidence or type(split) is not Split or type(packet) is not dict:
+        raise ValueError('typed evidence/split and exact trial packet required')
+    expected_keys = {'schema', 'trialId', 'trialCount', 'snapshotHash', 'strategyHash', 'role', 'range',
+                     'split', 'costScenarios', 'populationStatus', 'performanceAccepted', 'regimeAnalysis',
+                     'regimeReason', 'packetHash', 'costHash'}
+    if set(packet) != expected_keys: raise ValueError('unknown/missing trial fields')
+    if split.evaluation.end > len(evidence.bars): raise ValueError('evaluation outside supplied sessions')
+    scenarios = packet['costScenarios']
+    if type(scenarios) is not tuple: raise ValueError('immutable cost scenario references required')
+    rebuilt = bind_trial(split=split, role='evaluation', start=split.evaluation.start, end=split.evaluation.end,
+                         snapshot_hash=prefix_hash(evidence, split.evaluation.end - 1), strategy_hash=strategy_hash(strategy),
+                         trial_count=packet['trialCount'], trial_id=packet['trialId'], cost_sensitivity=scenarios,
+                         population_status=packet['populationStatus'], cost_hash=cost_hash(costs))
+    if canonical(rebuilt) != canonical(packet): raise ValueError('trial/source/strategy/range binding mismatch')
+    allowed = {'cancel_at', 'deadline', 'clock_points', 'max_steps'}
+    if set(controls) - allowed: raise ValueError('evaluation range/run id/trial total cannot be overridden')
+    result = run(evidence, strategy, costs, initial_cash=initial_cash, limits=limits,
+                 trial_count=packet['trialCount'], run_id=packet['trialId'], start_index=split.evaluation.start,
+                 end_index=split.evaluation.end, **controls)
+    return result | {'trialPacket': rebuilt, 'evaluationAccepted': False,
+                     'costSensitivityExecuted': False, 'regimeAnalysisExecuted': False}
+
+
+def execute_walk_forward(evidence, strategy, costs, *, folds, trial_count, trial_id, initial_cash, limits,
+                         cost_sensitivity, population_status):
+    """Fixed strategy and independently reset cash per fold; no fitting or carryover."""
+    disclosure = walk_forward(folds)
+    results = []
+    for i, fold in enumerate(folds):
+        packet = bind_trial(split=fold, role='evaluation', start=fold.evaluation.start, end=fold.evaluation.end,
+                  snapshot_hash=prefix_hash(evidence, fold.evaluation.end - 1), strategy_hash=strategy_hash(strategy),
+                  trial_count=trial_count, trial_id=text(trial_id) + ':fold:' + str(i),
+                  cost_sensitivity=cost_sensitivity, population_status=population_status, cost_hash=cost_hash(costs))
+        results.append(execute_trial(evidence, strategy, costs, split=fold, packet=packet,
+                                    initial_cash=initial_cash, limits=limits))
+    return disclosure | {'results': results, 'trialCount': trial_count,
+                          'cashModel': 'RESET_PER_FOLD_NOT_COMPOUNDED', 'optimizationExecuted': False}
+
+
+def execute_cost_sensitivity(evidence, strategy, *, scenarios, split, packet,
+                             initial_cash, limits):
+    """Explicit immutable cost labels/models; every scenario runs identical data.
+
+    Supplied trial totals and scenario registration are disclosures, not proof
+    of all prior tuning. No independent-performance or cost POST acceptance.
+    """
+    from .cost_model import Costs
+    if type(scenarios) is not tuple or not scenarios:
+        raise ValueError('immutable nonempty registered cost scenarios required')
+    for item in scenarios:
+        if type(item) is not tuple or len(item) != 2 or type(item[1]) is not Costs:
+            raise ValueError('scenario=(version, Costs) required')
+        text(item[0])
+    names = tuple(item[0] for item in scenarios)
+    if len(set(names)) != len(names) or type(packet) is not dict or packet.get('costScenarios') != names:
+        raise ValueError('exact unique packet cost scenario labels required')
+    # Verify the caller's base packet before creating scenario-specific hashes.
+    base_result = execute_trial(evidence, strategy, scenarios[0][1], split=split, packet=packet,
+                                initial_cash=initial_cash, limits=limits)
+    results = []
+    for index, (name, costs) in enumerate(scenarios):
+        scenario_packet = bind_trial(split=split, role='evaluation', start=split.evaluation.start,
+             end=split.evaluation.end, snapshot_hash=packet['snapshotHash'],
+             strategy_hash=packet['strategyHash'], trial_count=packet['trialCount'],
+             trial_id=packet['trialId'] + ':cost:' + name, cost_sensitivity=names,
+             population_status=packet['populationStatus'], cost_hash=cost_hash(costs))
+        result = base_result if index == 0 else execute_trial(
+            evidence, strategy, costs, split=split, packet=scenario_packet,
+            initial_cash=initial_cash, limits=limits)
+        results.append({'scenarioVersion': name, 'costHash': cost_hash(costs), 'result': result})
+    return {'schema': 'zen.cost-sensitivity/3-candidate', 'results': results,
+            'costSensitivityExecuted': True, 'performanceAccepted': False,
+            'trialCount': packet['trialCount'], 'trialCountStatus': 'CALLER_DISCLOSED_NOT_REGISTRY_PROOF'}

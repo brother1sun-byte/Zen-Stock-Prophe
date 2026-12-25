@@ -1,0 +1,37 @@
+"""Canonical JPX listed-instrument boundary for decision and persistence paths."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+CANONICAL_JPX_CODE_PATTERN = re.compile(r"\d[0-9ACDFGHJKLMNPRSTUWXY]\d[0-9ACDFGHJKLMNPRSTUWXY]")
+
+
+def validate_canonical_code(value: Any) -> str:
+    """Validate and normalize the provider-independent four-character code."""
+    if not isinstance(value, str) or not CANONICAL_JPX_CODE_PATTERN.fullmatch(value.strip().upper()):
+        raise ValueError("invalid canonical code")
+    return value.strip().upper()
+
+
+def normalize_decision_ticker(value: Any) -> str:
+    """Return the canonical Yahoo-style ticker for a JPX decision instrument."""
+    if not isinstance(value, str):
+        raise ValueError("JPX decision ticker is required")
+    raw = value.strip().upper()
+    if raw.endswith(".T"):
+        raw = raw[:-2]
+    try:
+        code = validate_canonical_code(raw)
+    except ValueError as exc:
+        raise ValueError("JPX decision ticker must be a four-character code") from exc
+    return f"{code}.T"
+
+
+def is_decision_ticker(value: Any) -> bool:
+    try:
+        normalize_decision_ticker(value)
+    except ValueError:
+        return False
+    return True

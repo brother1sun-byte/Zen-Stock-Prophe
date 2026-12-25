@@ -1,0 +1,374 @@
+"""Fixed G0/G1 managed DATA entry candidate. EDIT_ONLY / NOT_RUN.
+One interpreter selected by the normal execution tool; no child/owner service.
+G0 never compiles/imports application or test SOURCE. G1 selects I01-I20/J01-J06/N01-N16/P01-P08; producer cases require bound calendar DATA.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+PREP = Path('WEB_RUNTIME_ONLY')
+PYTHON = Path('WEB_RUNTIME_ONLY')
+PYTHON_SHA = '5640E9BE2FD33D05A1A9AE1228E2354609A69AB831605995EC4E2BD6DA8FFF5E'
+SOURCE_SHA = 'EA1D902E63061C83F5FE7DF4E2F68D8A96EA4DB6C5E92F610FB512717874F6C4'
+CASE_IDS = ('I01','I02','I03','I04','I05','I06','I07','I08','I09','I10','I11','I12','I13','I14','I15','I16','I17','I18','I19','I20','J01','J02','J03','J04','J05','J06','N01','N02','N03','N04','N05','N06','N07','N08','N09','N10','N11','N12','N13','N14','N15','N16','P01','P02','P03','P04','P05','P06','P07','P08')
+FILES = (
+    'daily_plan_data.py.bytes',
+    'test_producer_connections_fixed.py',
+    'test_explicit_caller_fixed.py',
+    'managed_data_entry.py',
+    'fixed_guard.py',
+    'verified_bytes_bootstrap.txt',
+    'package-__init__.py.bytes',
+    'package-component_pins.py.bytes',
+    'package-cost_model.py.bytes',
+    'package-observed_daily_contract.py.bytes',
+    'package-portfolio_risk.py.bytes',
+    'package-research_engine.py.bytes',
+    'package-journal_contract.py.bytes',
+    'package-evaluation_contract.py.bytes',
+    'package-research_journal_wire.py.bytes',
+    'package-consumer.py.bytes',
+    'source-px06.bytes',
+    'source-price.bytes',
+    'package-market_calendar.py.bytes',
+    'package-material_event_service.py.bytes',
+    'package-material_entry_policy.py.bytes',
+    'test_news_connections_fixed.py',
+    'package-jpx_instrument.py.bytes',
+    'package-tdnet_index_data.py.bytes',
+    'package-news_input_capture.py.bytes',
+    'test_retained_news_inputs_fixed.py',
+)
+PACKAGE = (
+    ('zen_explicit', 'package-__init__.py.bytes'),
+    ('zen_explicit.component_pins', 'package-component_pins.py.bytes'),
+    ('zen_explicit.cost_model', 'package-cost_model.py.bytes'),
+    ('zen_explicit.observed_daily_contract', 'package-observed_daily_contract.py.bytes'),
+    ('zen_explicit.portfolio_risk', 'package-portfolio_risk.py.bytes'),
+    ('zen_explicit.research_engine', 'package-research_engine.py.bytes'),
+    ('zen_explicit.journal_contract', 'package-journal_contract.py.bytes'),
+    ('zen_explicit.evaluation_contract', 'package-evaluation_contract.py.bytes'),
+    ('zen_explicit.research_journal_wire', 'package-research_journal_wire.py.bytes'),
+    ('zen_explicit.consumer', 'package-consumer.py.bytes'),
+    ('zen_explicit.market_calendar', 'package-market_calendar.py.bytes'),
+    ('zen_explicit.material_event_service', 'package-material_event_service.py.bytes'),
+    ('zen_explicit.material_entry_policy', 'package-material_entry_policy.py.bytes'),
+    ('zen_explicit.jpx_instrument', 'package-jpx_instrument.py.bytes'),
+    ('zen_explicit.tdnet_index_data', 'package-tdnet_index_data.py.bytes'),
+    ('zen_explicit.news_input_capture', 'package-news_input_capture.py.bytes'),
+    ('zen_explicit.daily_plan_data', 'daily_plan_data.py.bytes'),
+)
+CHECKS = ['protected dummy write', 'socket creation', 'DNS resolution',
+          'localhost connection audit', 'child process']
+RESULT_LIMIT = 16384
+
+
+class DevelopmentBudgetExpired(Exception):
+    pass
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest().upper()
+
+
+def ordinary(path, directory=False):
+    if path.resolve(strict=True) != path:
+        raise ValueError('redirected fixed path')
+    for item in (path, *path.parents):
+        if item.is_symlink() or getattr(item.lstat(), 'st_file_attributes', 0) & 0x400:
+            raise ValueError('reparse fixed path')
+    if not (path.is_dir() if directory else path.is_file()):
+        raise ValueError('ordinary fixed path required')
+
+
+def read_exact(path, size, expected):
+    ordinary(path)
+    with path.open('rb') as stream:
+        raw = stream.read(size + 1)
+    if len(raw) != size or digest(raw) != expected:
+        raise ValueError('fixed bytes changed')
+    return raw
+
+
+def check_budget(deadline_ns):
+    # Caller supplies this DATA run's approved ORIGINAL absolute deadline.
+    # No 25/150/1, 60/5 or 30-second contract is inferred or restarted here.
+    if time.monotonic_ns() >= deadline_ns:
+        raise DevelopmentBudgetExpired('approved DATA budget reached')
+
+
+def record_result(run, result):
+    raw = json.dumps(result, sort_keys=True, separators=(',', ':'),
+                     ensure_ascii=True, allow_nan=False).encode('ascii')
+    if len(raw) > RESULT_LIMIT:
+        raise ValueError('fixed result protocol bound')
+    path = run / 'result.json'
+    with path.open('xb') as stream:
+        if stream.write(raw) != len(raw):
+            raise OSError('short result write')
+        stream.flush()
+        os.fsync(stream.fileno())
+    read_exact(path, len(raw), digest(raw))
+    return dict(path=str(path), bytes=len(raw), sha256=digest(raw))
+
+
+def fixed_package(held, manifest, deadline_ns):
+    """Only this fixed package, compiled from already verified immutable bytes."""
+    import builtins
+    from types import ModuleType
+    if any(name == 'zen_explicit' or name.startswith('zen_explicit.')
+           for name in sys.modules):
+        raise ValueError('fixed package namespace already occupied')
+    # Explicit standard-library roots only. No application import falls back
+    # to sys.path, a finder, a supplied module, or a caller-selected package.
+    standard = {name: builtins.__import__(name, fromlist=('__name__',)) for name in (
+        '__future__', 'copy', 'dataclasses', 'datetime', 'decimal', 'fractions',
+        'functools', 'hashlib', 'json', 'math', 're', 'email.utils',
+        'urllib.parse', 'xml.etree.ElementTree', 'typing', 'pathlib', 'html.parser')}
+    standard_roots = {name.split('.')[0]: builtins.__import__(name.split('.')[0])
+                      for name in standard}
+    # Only the two absolute project imports in unchanged A source are rebound.
+    news_imports = {
+        ('zen_explicit.material_event_service', 'market_calendar'): 'zen_explicit.market_calendar',
+        ('zen_explicit.material_entry_policy', 'material_event_service'): 'zen_explicit.material_event_service',
+    }
+    modules = {}
+    def fixed_import(name, globals=None, locals=None, fromlist=(), level=0):
+        fromlist = () if fromlist is None else fromlist
+        if level == 0 and name in standard:
+            target = standard[name] if fromlist else standard_roots[name.split('.')[0]]
+        elif (level == 0 and type(globals) is dict
+                and (globals.get('__name__'), name) in news_imports
+                and globals.get('__name__') in modules
+                and modules[globals['__name__']].__dict__ is globals):
+            full = news_imports[(globals['__name__'], name)]
+            if full not in modules or sys.modules.get(full) is not modules[full]:
+                raise ImportError('unbound fixed news dependency')
+            target = modules[full]
+        elif (level == 1 and type(globals) is dict
+                and globals.get('__package__') == 'zen_explicit'
+                and globals.get('__name__') in modules
+                and modules[globals['__name__']].__dict__ is globals):
+            full = 'zen_explicit' + ('.' + name if name else '')
+            if full not in modules or sys.modules.get(full) is not modules[full]:
+                raise ImportError('unbound fixed package module')
+            target = modules[full]
+            if not name:
+                for item in fromlist:
+                    child = 'zen_explicit.' + item
+                    if (child not in modules or sys.modules.get(child) is not modules[child]
+                            or getattr(target, item, None) is not modules[child]):
+                        raise ImportError('unbound fixed package member')
+        else:
+            raise ImportError('import outside fixed package/standard roots')
+        if any(item == '*' or not hasattr(target, item) for item in fromlist):
+            raise ImportError('unbound fixed import attribute')
+        return target
+    scoped_builtins = dict(vars(builtins), __import__=fixed_import)
+    for name, asset in PACKAGE:
+        check_budget(deadline_ns)
+        module = ModuleType(name)
+        module.__dict__.update(__file__=str(PREP / asset), __package__='zen_explicit',
+            __builtins__=scoped_builtins,
+            __verified_source_sha256__=manifest['files'][asset]['sha256'])
+        if name == 'zen_explicit':
+            module.__path__ = ()
+        modules[name] = module
+        sys.modules[name] = module
+        if name != 'zen_explicit':
+            setattr(modules['zen_explicit'], name.rsplit('.', 1)[1], module)
+        # No path read/import occurs here. Exactly held[asset] is compiled once.
+        exec(compile(held[asset], str(PREP / asset), 'exec',
+                     dont_inherit=True, optimize=0), module.__dict__)
+    def verify_binding():
+        if {name for name in sys.modules if name == 'zen_explicit' or
+                name.startswith('zen_explicit.')} != set(modules):
+            raise ValueError('fixed package namespace changed')
+        if modules['zen_explicit'].__path__ != ():
+            raise ValueError('fixed package search path changed')
+        for name, asset in PACKAGE:
+            module = modules[name]
+            if (sys.modules.get(name) is not module
+                    or module.__dict__.get('__builtins__') is not scoped_builtins
+                    or module.__dict__.get('__file__') != str(PREP / asset)
+                    or module.__dict__.get('__verified_source_sha256__') !=
+                       manifest['files'][asset]['sha256']):
+                raise ValueError('fixed package module binding changed')
+            if name != 'zen_explicit' and getattr(modules['zen_explicit'],
+                    name.rsplit('.', 1)[1], None) is not module:
+                raise ValueError('fixed package member binding changed')
+    verify_binding()
+    return modules['zen_explicit.daily_plan_data'].__dict__, scoped_builtins, verify_binding
+
+
+def main():
+    # stage, retained manifest SHA, original absolute budget, coordinator record
+    # reference, and G0 result SHA (G0 uses "-"). These are DATA, not authority.
+    if len(sys.argv) != 6:
+        raise ValueError('fixed stage/manifest/budget/allocation/G0 reference required')
+    stage, manifest_sha, deadline_text, allocation_ref, g0_sha = sys.argv[1:]
+    if (stage not in ('G0', 'G1') or not allocation_ref or
+            not deadline_text.isascii() or not deadline_text.isdecimal()):
+        raise ValueError('fixed managed DATA request')
+    deadline_ns = int(deadline_text)
+    check_budget(deadline_ns)
+    if (os.name != 'nt' or not sys.flags.isolated or not sys.flags.no_site or
+            not sys.flags.dont_write_bytecode or Path.cwd() != PREP or
+            Path(sys.executable).resolve(strict=True) != PYTHON or
+            __file__ != str(PREP / 'managed_data_entry.py') or
+            type(globals().get('__verified_source_sha256__')) is not str):
+        raise ValueError('fixed runtime and retained bytes entry required')
+    ordinary(PREP, True)
+    read_exact(PYTHON, 107312, PYTHON_SHA)
+    manifest_path = PREP / 'FIXED_MANIFEST.json'
+    ordinary(manifest_path)
+    with manifest_path.open('rb') as stream:
+        manifest_raw = stream.read(65537)
+    if len(manifest_raw) > 65536 or digest(manifest_raw) != manifest_sha:
+        raise ValueError('retained manifest mismatch')
+    manifest = json.loads(manifest_raw)
+    if (manifest['schema'] != 'DAILYPLAN_RETAINED_PRODUCER_INPUT_PREPARATION_R6' or
+            set(manifest['files']) != set(FILES) or
+            tuple(manifest['caseIds']) != CASE_IDS or
+            manifest['packageModules'] != dict(PACKAGE) or
+            manifest['sourceSHA256'] != SOURCE_SHA or
+            manifest['files']['daily_plan_data.py.bytes']['sha256'] != SOURCE_SHA or
+            __verified_source_sha256__ != manifest['files']['managed_data_entry.py']['sha256']):
+        raise ValueError('fixed packet mismatch')
+    held = {}
+    for name in FILES:
+        check_budget(deadline_ns)
+        pin = manifest['files'][name]
+        data = read_exact(PREP / name, pin['bytes'], pin['sha256'])
+        # G0 may hash SOURCE as inert bytes, but retains/executes only the guard.
+        if name == 'fixed_guard.py' or (stage == 'G1' and name not in
+                ('managed_data_entry.py', 'verified_bytes_bootstrap.txt')):
+            held[name] = data
+        del data
+    if stage == 'G0':
+        if g0_sha != '-':
+            raise ValueError('G0 has no predecessor result')
+    else:
+        g0_path = PREP / 'run-g0' / 'result.json'
+        ordinary(g0_path)
+        with g0_path.open('rb') as stream:
+            g0_raw = stream.read(RESULT_LIMIT + 1)
+        if len(g0_raw) > RESULT_LIMIT or digest(g0_raw) != g0_sha:
+            raise ValueError('retained G0 result mismatch')
+        previous = json.loads(g0_raw)
+        if (previous.get('schema') != 'DAILYPLAN_FIXED_PACKAGE_OBSERVATION_R2' or
+                previous.get('stage') != 'G0' or previous.get('manifestSHA256') != manifest_sha or
+                previous.get('guardChecks') != CHECKS or
+                previous.get('sourcePinsUnchanged') is not True or
+                previous.get('budgetExpired') is not False or
+                previous.get('stageCompleted') is not True or
+                previous.get('applicationLoaded') is not False or
+                previous.get('applicationLoadAttempted') is not False):
+            raise ValueError('G0 boundary observation missing')
+        # The caller separately confirms G0's managed process exit. A file hash
+        # alone is not a process-exit, resource-allocation or approval receipt.
+    check_budget(deadline_ns)
+    run = PREP / ('run-g0' if stage == 'G0' else 'run-g1')
+    run.mkdir(exist_ok=False)
+    ordinary(run, True)
+    for name in ('scratch', 'protected-dummy'):
+        (run / name).mkdir(exist_ok=False)
+    result = dict(schema='DAILYPLAN_FIXED_PACKAGE_OBSERVATION_R2',
+        stage=stage, sourceSHA256=SOURCE_SHA, manifestSHA256=manifest_sha,
+        allocationReference=allocation_ref, originalDeadlineNs=deadline_ns,
+        guardChecks=[], applicationLoaded=False, applicationLoadAttempted=False,
+        sourcePinsUnchanged=False,
+        declaredCases=list(CASE_IDS) if stage == 'G1' else [],
+        completedCases=0, caseResults=[], firstTestFailure=None, entryFailure=None,
+        allCasesPassed=False, budgetExpired=False, stageCompleted=False,
+        producerModulesImported=False, processExitConfirmed=False,
+        ownerAbnormalCasesTested=False, formalReviewPassed=False,
+        TEST_ONLY=True, ordersAuthorized=False, wholeTaskAccepted=0)
+    phase = 'install-guard'
+    try:
+        guard = dict(__name__='fixed_managed_data_guard')
+        exec(compile(held['fixed_guard.py'], 'PINNED_DATA_GUARD',
+                     'exec', dont_inherit=True, optimize=0), guard)
+        deny_network, deny_process = guard['install_guard'](PREP, run)
+        result['guardChecks'] = guard['guard_probes'](run, deny_network, deny_process)
+        check_budget(deadline_ns)
+        if stage == 'G1':
+            phase = 'load-fixed-DATA'
+            result['applicationLoadAttempted'] = True
+            sut, scoped_builtins, verify_binding = fixed_package(held, manifest, deadline_ns)
+            result['applicationLoaded'] = True
+            result['producerModulesImported'] = True
+            result['loadedPackagePins'] = {
+                name: manifest['files'][asset]['sha256'] for name, asset in PACKAGE}
+            fixtures = dict(__name__='fixed_connection_fixtures', __builtins__=scoped_builtins)
+            caller_tests = dict(__name__='fixed_consumer_call_tests', __builtins__=scoped_builtins)
+            news_tests = dict(__name__='fixed_news_connection_tests', __builtins__=scoped_builtins)
+            capture_tests = dict(__name__='fixed_retained_input_tests', __builtins__=scoped_builtins)
+            for asset, namespace in (
+                    ('test_producer_connections_fixed.py', fixtures),
+                    ('test_explicit_caller_fixed.py', caller_tests),
+                    ('test_news_connections_fixed.py', news_tests),
+                    ('test_retained_news_inputs_fixed.py', capture_tests)):
+                exec(compile(held[asset], str(PREP / asset), 'exec',
+                             dont_inherit=True, optimize=0), namespace)
+            if (tuple(fixtures['CASE_IDS']) + tuple(caller_tests['CASE_IDS'])
+                    + tuple(news_tests['CASE_IDS']) + tuple(capture_tests['CASE_IDS'])) != CASE_IDS:
+                raise ValueError('fixed test inventory')
+            sources = {ref: held[name] for ref, name in manifest['producerArtifacts'].items()}
+            context = dict(sut=sut, fixtures=fixtures, sources=sources,
+                capture=sys.modules['zen_explicit.news_input_capture'].capture_material_inputs)
+            phase = 'fixed-package-DATA-cases'
+            for case_id in CASE_IDS:
+                result['nextCase'] = case_id
+                check_budget(deadline_ns)
+                verify_binding()
+                namespace = (fixtures if case_id.startswith('I') else
+                             caller_tests if case_id.startswith('J') else
+                             news_tests if case_id.startswith('N') else capture_tests)
+                try:
+                    namespace['case_' + case_id](context)
+                    verify_binding()
+                except BaseException as error:
+                    failure = dict(caseId=case_id, exceptionType=type(error).__name__)
+                    result['firstTestFailure'] = failure
+                    result['caseResults'].append(dict(failure, status='FAIL'))
+                    result['completedCases'] = len(result['caseResults'])
+                    break
+                result['caseResults'].append(dict(caseId=case_id, status='PASS'))
+                result['completedCases'] = len(result['caseResults'])
+            result['allCasesPassed'] = (result['completedCases'] == len(CASE_IDS)
+                                       and result['firstTestFailure'] is None)
+        check_budget(deadline_ns)
+        phase = 'after-pins'
+        for name in FILES:
+            pin = manifest['files'][name]
+            read_exact(PREP / name, pin['bytes'], pin['sha256'])
+        read_exact(manifest_path, len(manifest_raw), manifest_sha)
+        result['sourcePinsUnchanged'] = True
+        check_budget(deadline_ns)
+        result['stageCompleted'] = (result['guardChecks'] == CHECKS and
+            (stage == 'G0' or result['allCasesPassed'] is True))
+    except DevelopmentBudgetExpired:
+        result['budgetExpired'] = True
+    except BaseException as error:
+        result['entryFailure'] = dict(phase=phase, exceptionType=type(error).__name__)
+    result['observedAtNs'] = time.monotonic_ns()
+    # A native call/case can run past a checkpoint. This is cooperative budget
+    # detection, not a real-time guarantee or a forced process timeout.
+    if result['observedAtNs'] >= deadline_ns:
+        result['budgetExpired'] = True
+        result['stageCompleted'] = False
+    receipt = record_result(run, result)
+    within_budget = time.monotonic_ns() < deadline_ns
+    exit_code = 0 if result['stageCompleted'] and within_budget else 1
+    print(json.dumps(dict(receipt=receipt,recordReadbackVerified=True,
+                          recordingWithinBudget=within_budget,exitCode=exit_code),
+                     sort_keys=True,separators=(',', ':')))
+    return exit_code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

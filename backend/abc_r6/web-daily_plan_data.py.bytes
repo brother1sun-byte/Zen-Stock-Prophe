@@ -1,0 +1,1541 @@
+"""Unconnected TEST_ONLY DailyPlan DATA candidate; no I/O or trading authority."""
+import hashlib
+import json
+import re
+from datetime import datetime, date, timezone
+
+MAX_BYTES = 65536
+MAX_CHECKS = 64
+MAX_DEPENDENCIES = 16
+MAX_HISTORY = 32
+VERSION = 'DAILY_PLAN_DATA_CANDIDATE_V1'
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate key')
+        result[key] = value
+    return result
+
+
+def _reject_number(value):
+    raise ValueError('noninteger JSON number')
+
+
+def _load(raw):
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_BYTES:
+        raise ValueError('immutable bounded bytes')
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs,
+                          parse_float=_reject_number, parse_constant=_reject_number)
+    except (UnicodeError, RecursionError) as error:
+        raise ValueError('bounded JSON') from error
+
+
+def _fields(value, keys):
+    if type(value) is not dict or set(value) != set(keys):
+        raise ValueError('closed object')
+
+
+def _text(value):
+    if type(value) is not str or not value or value != value.strip() or len(value) > 128:
+        raise ValueError('bounded text')
+    return value
+
+
+def _time(value):
+    _text(value)
+    try:
+        result = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if result.tzinfo is None or result.utcoffset() is None:
+            raise ValueError('aware timestamp required')
+        return result.astimezone(timezone.utc)
+    except (OverflowError, TypeError) as error:
+        raise ValueError('representable timestamp') from error
+
+
+def _hash(raw):
+    return hashlib.sha256(raw).hexdigest().upper()
+
+
+def _dump(value):
+    raw = json.dumps(value, sort_keys=True, separators=(',', ':'),
+                     ensure_ascii=True, allow_nan=False).encode('ascii')
+    if len(raw) > MAX_BYTES:
+        raise ValueError('output bound')
+    return raw
+
+
+def _definition(value):
+    _fields(value, ('planId', 'market', 'tradingDate', 'isTradingDay', 'sessionOpen',
+                    'sessionClose', 'inputVersion', 'evidenceStatus', 'expiresAt',
+                    'checks'))
+    for name in ('planId', 'inputVersion'):
+        _text(value[name])
+    if type(value['market']) is not str or value['market'] not in ('JP', 'US', 'CRYPTO'):
+        raise ValueError('market')
+    if type(value['isTradingDay']) is not bool:
+        raise ValueError('explicit calendar boolean')
+    if type(value['tradingDate']) is not str or date.fromisoformat(value['tradingDate']).isoformat() != value['tradingDate']:
+        raise ValueError('explicit trading date')
+    opens, closes, expires = (_time(value[name]) for name in ('sessionOpen', 'sessionClose', 'expiresAt'))
+    if not opens < closes or expires < opens:
+        raise ValueError('session/expiry order')
+    if type(value['evidenceStatus']) is not str or value['evidenceStatus'] not in ('CONFIRMED', 'UNKNOWN', 'NOT_AVAILABLE'):
+        raise ValueError('explicit evidence status')
+    checks = value['checks']
+    if type(checks) is not list or not 0 < len(checks) <= MAX_CHECKS:
+        raise ValueError('bounded checks')
+    identifiers = set()
+    for check in checks:
+        _fields(check, ('id', 'inputVersion', 'availability', 'dependencies'))
+        identifier = _text(check['id'])
+        if identifier in identifiers or check['inputVersion'] != value['inputVersion'] or type(check['inputVersion']) is not str:
+            raise ValueError('unique check/same input version')
+        identifiers.add(identifier)
+        if type(check['availability']) is not str or check['availability'] not in ('AVAILABLE', 'UNKNOWN', 'NOT_AVAILABLE'):
+            raise ValueError('availability')
+        dependencies = check['dependencies']
+        if type(dependencies) is not list or len(dependencies) > MAX_DEPENDENCIES:
+            raise ValueError('bounded dependencies')
+        if any(type(item) is not str or not item for item in dependencies) or len(set(dependencies)) != len(dependencies):
+            raise ValueError('dependency identifiers')
+    for check in checks:
+        if any(item not in identifiers or item == check['id'] for item in check['dependencies']):
+            raise ValueError('declared dependency')
+    # A cyclic checklist never becomes ready merely by acknowledging all items.
+    visiting, visited = set(), set()
+    by_id = {check['id']: check for check in checks}
+    def visit(identifier):
+        if identifier in visiting:
+            raise ValueError('dependency cycle')
+        if identifier in visited:
+            return
+        visiting.add(identifier)
+        for dependency in by_id[identifier]['dependencies']:
+            visit(dependency)
+        visiting.remove(identifier)
+        visited.add(identifier)
+    for identifier in identifiers:
+        visit(identifier)
+
+
+def _state(definition, now, completed):
+    if not definition['isTradingDay']:
+        return 'SKIPPED_NON_TRADING_DAY'
+    if now >= _time(definition['expiresAt']):
+        return 'EXPIRED'
+    if definition['evidenceStatus'] != 'CONFIRMED' or any(check['availability'] != 'AVAILABLE' for check in definition['checks']):
+        return 'WAITING_MANUAL'
+    return 'COMPLETED' if len(completed) == len(definition['checks']) else 'PENDING'
+
+
+def create_daily_plan_data(request_raw):
+    """Explicit artificial calendar/clock DATA; no automatic session finality."""
+    request = _load(request_raw)
+    _fields(request, ('definition', 'now'))
+    _definition(request['definition'])
+    now = _time(request['now'])
+    return _dump(dict(version=VERSION, definition=request['definition'],
+                      state=_state(request['definition'], now, []), completed=[],
+                      createdAt=request['now'], lastAt=request['now'], history=[], lastEvent=None,
+                      sourceAccepted=False, authority=False, ordersAuthorized=False,
+                      wholeTaskAccepted=0))
+
+
+def transition_daily_plan_data(previous_raw, event_raw):
+    """Replay prior DATA history; no authenticity of the initial assertion is claimed."""
+    previous = _load(previous_raw)
+    _fields(previous, ('version', 'definition', 'state', 'completed', 'createdAt',
+                       'lastAt', 'history', 'lastEvent', 'sourceAccepted', 'authority',
+                       'ordersAuthorized', 'wholeTaskAccepted'))
+    if type(previous['history']) is not list or len(previous['history']) > MAX_HISTORY:
+        raise ValueError('history bound')
+    replay = create_daily_plan_data(_dump(dict(definition=previous['definition'], now=previous['createdAt'])))
+    for entry in previous['history']:
+        if type(entry) is not dict or 'event' not in entry:
+            raise ValueError('history entry')
+        replay = _advance(replay, _dump(entry['event']))
+    if replay != previous_raw:
+        raise ValueError('previous state/history does not replay exactly')
+    return _advance(previous_raw, event_raw)
+
+
+def _advance(previous_raw, event_raw):
+    previous, event = _load(previous_raw), _load(event_raw)
+    _fields(previous, ('version', 'definition', 'state', 'completed', 'lastAt',
+                       'createdAt', 'history', 'lastEvent', 'sourceAccepted', 'authority',
+                       'ordersAuthorized', 'wholeTaskAccepted'))
+    if previous['version'] != VERSION or any(previous[key] is not False for key in ('sourceAccepted', 'authority', 'ordersAuthorized')) or type(previous['wholeTaskAccepted']) is not int or previous['wholeTaskAccepted'] != 0:
+        raise ValueError('non-authorizing candidate')
+    _definition(previous['definition'])
+    if type(previous['history']) is not list or len(previous['history']) > MAX_HISTORY:
+        raise ValueError('history bound')
+    seen_events = set()
+    for entry in previous['history']:
+        _fields(entry, ('eventId', 'eventHash', 'previousBytesSHA', 'previousState',
+                        'previousAt', 'previousCompleted', 'event'))
+        _text(entry['eventId'])
+        if entry['eventId'] in seen_events:
+            raise ValueError('duplicate history event')
+        seen_events.add(entry['eventId'])
+        if type(entry['eventHash']) is not str or entry['eventHash'] != _hash(_dump(entry['event'])):
+            raise ValueError('history event changed')
+        if type(entry['previousBytesSHA']) is not str or len(entry['previousBytesSHA']) != 64 or any(char not in '0123456789ABCDEF' for char in entry['previousBytesSHA']):
+            raise ValueError('historical byte reference')
+        _time(entry['previousAt'])
+        if type(entry['previousCompleted']) is not list or any(type(item) is not str for item in entry['previousCompleted']):
+            raise ValueError('historical completed identifiers')
+    if type(previous['completed']) is not list or any(type(item) is not str for item in previous['completed']) or len(set(previous['completed'])) != len(previous['completed']):
+        raise ValueError('completed identifiers')
+    ids = {check['id'] for check in previous['definition']['checks']}
+    if not set(previous['completed']) <= ids:
+        raise ValueError('foreign completion')
+    if type(previous['state']) is not str or previous['state'] not in ('PENDING', 'COMPLETED', 'WAITING_MANUAL', 'EXPIRED', 'REASSESS_REQUIRED', 'SKIPPED', 'SKIPPED_NON_TRADING_DAY'):
+        raise ValueError('state')
+    _fields(event, ('eventId', 'kind', 'at', 'inputVersion', 'newInputVersion', 'checkId', 'reason'))
+    _text(event['eventId'])
+    if type(event['kind']) is not str or event['kind'] not in ('REVIEW', 'COMPLETE_CHECK', 'SKIP', 'INPUT_CHANGED', 'RISK_EXCEEDED'):
+        raise ValueError('event kind')
+    if type(event['inputVersion']) is not str or event['inputVersion'] != previous['definition']['inputVersion']:
+        raise ValueError('mixed input version')
+    if event['kind'] == 'INPUT_CHANGED':
+        _text(event['newInputVersion'])
+        if event['newInputVersion'] == event['inputVersion']:
+            raise ValueError('distinct new input version')
+    elif event['newInputVersion'] is not None:
+        raise ValueError('unexpected new input version')
+    at = _time(event['at'])
+    if at < _time(previous['lastAt']):
+        raise ValueError('backdated event')
+    event_hash = _hash(_dump(event))
+    last = previous['lastEvent']
+    if last is not None:
+        _fields(last, ('id', 'sha256'))
+        if not previous['history'] or previous['history'][-1]['eventId'] != last['id'] or previous['history'][-1]['eventHash'] != last['sha256']:
+            raise ValueError('last event/history mismatch')
+        if last['id'] == event['eventId']:
+            if last['sha256'] != event_hash:
+                raise ValueError('idempotency conflict')
+            return previous_raw
+    elif previous['history']:
+        raise ValueError('missing last event')
+    if len(previous['history']) == MAX_HISTORY:
+        raise ValueError('history full')
+    if any(item.get('eventId') == event['eventId'] for item in previous['history'] if type(item) is dict):
+        raise ValueError('non-latest duplicate event')
+    if type(event['reason']) is not str or len(event['reason']) > 128:
+        raise ValueError('reason')
+    if event['kind'] in ('INPUT_CHANGED', 'RISK_EXCEEDED', 'SKIP') and not event['reason']:
+        raise ValueError('mandatory event reason')
+    if event['kind'] == 'COMPLETE_CHECK':
+        if type(event['checkId']) is not str or event['checkId'] not in ids:
+            raise ValueError('check')
+    elif event['checkId'] is not None:
+        raise ValueError('unexpected check')
+    completed = list(previous['completed'])
+    state = previous['state']
+    terminal = ('EXPIRED', 'REASSESS_REQUIRED', 'SKIPPED', 'SKIPPED_NON_TRADING_DAY')
+    if state not in terminal:
+        state = _state(previous['definition'], at, completed)
+        if state not in terminal and event['kind'] in ('INPUT_CHANGED', 'RISK_EXCEEDED'):
+            state = 'REASSESS_REQUIRED'
+        elif state not in terminal and event['kind'] == 'SKIP':
+            state = 'SKIPPED'
+        elif event['kind'] == 'COMPLETE_CHECK':
+            if state == 'EXPIRED':
+                raise ValueError('not ready to acknowledge')
+            check = next(item for item in previous['definition']['checks'] if item['id'] == event['checkId'])
+            if check['availability'] != 'AVAILABLE':
+                raise ValueError('manual evidence required for this check')
+            if not set(check['dependencies']) <= set(completed):
+                raise ValueError('dependency incomplete')
+            if event['checkId'] not in completed:
+                completed.append(event['checkId'])
+            state = _state(previous['definition'], at, completed)
+    history = previous['history'] + [dict(eventId=event['eventId'], eventHash=event_hash,
+                 previousBytesSHA=_hash(previous_raw), previousState=previous['state'],
+                 previousAt=previous['lastAt'], previousCompleted=previous['completed'],
+                 event=event)]
+    return _dump(dict(previous, state=state, completed=completed, lastAt=event['at'],
+                      history=history, lastEvent=dict(id=event['eventId'], sha256=event_hash)))
+
+
+# Composition is a new, unadopted reference-envelope contract. The v2 DATA
+# implementation above is retained byte-for-byte; V1 itself imports no producer.
+COMPOSITION_VERSION = 'DAILY_PLAN_REFERENCE_COMPOSITION_CANDIDATE_V1'
+RETENTION_CONTRACT = 'CALLER_OWNS_EXACT_BYTES_THROUGH_ALL_PLAN_REFERENCES_V1'
+_COMPOSE_SOURCES = {
+    'candidate': {'portfolio_risk.batch':
+        'FB677CE445DD0549FFAB961AF98840300B70DA3FF0575069A0918E0199F38920'},
+    'portfolio': {'portfolio_risk.portfolio_state':
+        'FB677CE445DD0549FFAB961AF98840300B70DA3FF0575069A0918E0199F38920'},
+    'journal': {'research_journal_wire.journal_snapshot':
+        '32108DD885FE5FE9CB0D75503BBEE0C15AC917E8E07DEC1AB88AF4688B29F69C'},
+    'px06': dict.fromkeys((
+        'breakout_contract.freeze_previous_line',
+        'breakout_contract.evaluate_bound',
+        'breakout_contract.build_bound_card',
+        'breakout_contract.record_bound_event'),
+        '3A29025557E5EAD27E8DFCF8B98697CABA3310BDC91925FB4909AB2BEA9C2B8F'),
+}
+_COMPOSE_SOURCES['px06']['breakout_events.current_state'] = (
+    '49EF363677F192F19B383DB95C49BBA8626B492907F2276D1D8DAF084A1522BE')
+_COMPOSE_MEANINGS = (
+    'CONTRACT_VERSION', 'INPUT_IDENTITY', 'SOURCE_GENERATION', 'TIME',
+    'MARKET', 'TIMEFRAME', 'EVIDENCE', 'OBSERVATION', 'COMPUTATION',
+    'RESEARCH', 'PERFORMANCE', 'ELIGIBILITY',
+)
+
+
+def _composition_refs(value, known):
+    if type(value) is not list or not value:
+        raise ValueError('nonempty reference list')
+    for ref in value:
+        _text(ref)
+        if ref not in known:
+            raise ValueError('unbound reference')
+    if len(set(value)) != len(value):
+        raise ValueError('duplicate reference')
+    return value
+
+
+def _composition_artifacts(descriptors, retained):
+    """Hold strong references during this call, without copying producer bytes.
+
+    The caller owns retention after return and on failure. It must resolve each
+    original before passing it here, detect external replacement, retain old
+    editions while any plan/history uses them, and never silently repoint an ID.
+    This function checks only the bytes supplied now, not files or provider truth.
+    """
+    if type(descriptors) is not list or not descriptors or type(retained) is not dict:
+        raise ValueError('explicit artifacts and caller retention required')
+    if any(type(key) is not str for key in retained):
+        raise ValueError('opaque artifact IDs must be strings')
+    indexed, held = {}, []
+    for descriptor in descriptors:
+        _fields(descriptor, ('id', 'bytes', 'sha256'))
+        ref = _text(descriptor['id'])
+        if ref in indexed:
+            raise ValueError('duplicate artifact identity')
+        size, digest = descriptor['bytes'], descriptor['sha256']
+        if type(size) is not int or size < 0:
+            raise ValueError('exact original byte length')
+        if (type(digest) is not str or len(digest) != 64 or
+                any(char not in '0123456789ABCDEF' for char in digest)):
+            raise ValueError('artifact SHA256')
+        raw = retained.get(ref)
+        if type(raw) is not bytes or len(raw) != size or _hash(raw) != digest:
+            raise ValueError('original missing or changed: ' + ref)
+        indexed[ref] = descriptor
+        held.append(raw)
+    return indexed, tuple(held)
+
+
+def _composition_bindings(value, artifacts, input_version):
+    """Validate reference edges, not the meaning of opaque producer documents."""
+    if type(value) is not list:
+        raise ValueError('explicit bindings')
+    indexed = {}
+    for binding in value:
+        _fields(binding, ('id', 'role', 'entryPoint', 'sourceRef', 'inputRefs',
+                          'outputRefs', 'planInputVersion', 'fieldRefs'))
+        identifier = _text(binding['id'])
+        role = _text(binding['role'])
+        if identifier in indexed or role not in _COMPOSE_SOURCES:
+            raise ValueError('unique supported binding; news is not connected')
+        entry = _text(binding['entryPoint'])
+        source_sha = _COMPOSE_SOURCES[role].get(entry)
+        source_ref = _text(binding['sourceRef'])
+        if (source_sha is None or source_ref not in artifacts or
+                artifacts[source_ref]['sha256'] != source_sha):
+            raise ValueError('producer entry/source identity')
+        if (type(binding['planInputVersion']) is not str or
+                binding['planInputVersion'] != input_version):
+            raise ValueError('explicit plan-to-reference edition mapping')
+        inputs = _composition_refs(binding['inputRefs'], artifacts)
+        outputs = _composition_refs(binding['outputRefs'], artifacts)
+        fields = binding['fieldRefs']
+        if type(fields) is not list:
+            raise ValueError('explicit field references')
+        seen = set()
+        for field in fields:
+            _fields(field, ('artifactRef', 'field', 'meaning'))
+            ref, path, meaning = (_text(field[name]) for name in
+                                  ('artifactRef', 'field', 'meaning'))
+            if ref not in inputs + outputs or meaning not in _COMPOSE_MEANINGS:
+                raise ValueError('field origin/meaning')
+            key = (ref, path, meaning)
+            if key in seen:
+                raise ValueError('duplicate field reference')
+            seen.add(key)
+        indexed[identifier] = binding
+    return indexed
+
+
+def _composition_declarations(request, bindings):
+    """Validate the complete plan/reference declarations without producing a plan."""
+    _fields(request, ('version', 'retentionContract', 'definition', 'now',
+                      'artifacts', 'bindings', 'checkBindings'))
+    if (request['version'] != COMPOSITION_VERSION or
+            request['retentionContract'] != RETENTION_CONTRACT):
+        raise ValueError('candidate composition/retention contract')
+    _definition(request['definition'])
+    _time(request['now'])
+    checks = request['definition']['checks']
+    entries = request['checkBindings']
+    if type(entries) is not list or len(entries) != len(checks):
+        raise ValueError('one binding declaration per check')
+    declarations = {}
+    for entry in entries:
+        _fields(entry, ('checkId', 'bindingIds', 'purpose', 'newsRequired'))
+        check_id = _text(entry['checkId'])
+        if check_id in declarations or check_id not in {c['id'] for c in checks}:
+            raise ValueError('unique declared check')
+        purpose = _text(entry['purpose'])
+        if purpose not in ('PLAN_REVIEW', 'OBSERVATION', 'RESEARCH',
+                           'PERFORMANCE', 'TRADE_ELIGIBILITY'):
+            raise ValueError('check purpose')
+        if type(entry['newsRequired']) is not bool:
+            raise ValueError('explicit strategy news dependency')
+        if type(entry['bindingIds']) is not list:
+            raise ValueError('check binding references')
+        if entry['bindingIds']:
+            _composition_refs(entry['bindingIds'], bindings)
+        declarations[check_id] = entry
+    return declarations
+
+
+def _composition_document(request, bindings):
+    """Reuse existing DATA states; no hash or producer label grants readiness."""
+    declarations = _composition_declarations(request, bindings)
+    checks = request['definition']['checks']
+    effective, assessments = [], []
+    for check in checks:
+        entry = declarations[check['id']]
+        availability = check['availability']
+        reasons = []
+        disposition = 'REVIEW'
+        if not entry['bindingIds']:
+            reasons.append('PRODUCER_BINDING_NOT_CONNECTED')
+        if entry['purpose'] in ('PERFORMANCE', 'TRADE_ELIGIBILITY'):
+            reasons.append(entry['purpose'] + '_BINDING_NOT_CONNECTED')
+        if reasons and availability == 'AVAILABLE':
+            availability = 'UNKNOWN'
+        if reasons:
+            disposition = 'UNCONNECTED'
+        if entry['newsRequired']:
+            availability = 'NOT_AVAILABLE'
+            disposition = 'SKIP'
+            reasons.append('NEWS_PRODUCER_CONTRACT_UNCONFIRMED')
+        elif availability != 'AVAILABLE' and not reasons:
+            disposition = 'WAIT'
+        effective.append(dict(check, availability=availability))
+        assessments.append(dict(checkId=check['id'], purpose=entry['purpose'],
+            disposition=disposition, reasons=reasons,
+            declaredAvailability=check['availability'],
+            effectiveAvailability=availability,
+            producerFactsInterpreted=False, performanceAccepted=False,
+            tradeEligibilityAccepted=False, ordersAuthorized=False))
+    definition = dict(request['definition'], checks=effective)
+    plan = _load(create_daily_plan_data(_dump(dict(
+        definition=definition, now=request['now']))))
+    return dict(version=COMPOSITION_VERSION, request=request, plan=plan,
+        checkAssessments=assessments,
+        news=dict(status='UNCONNECTED', reason='NEWS_PRODUCER_CONTRACT_UNCONFIRMED'),
+        sourceBinding='EXACT_SUPPLIED_BYTES_ONLY',
+        inputEditionAuthority='CALLER_DECLARED_MAPPING_NOT_PROVEN_EQUIVALENCE',
+        availabilityAuthority='EXPLICIT_PLAN_ASSERTION_NOT_HASH_DERIVED',
+        producerFieldProjection='NOT_CONNECTED',
+        producerAuthentication=False, producerContractAdopted=False,
+        sourceAccepted=False, authority=False, ordersAuthorized=False,
+        wholeTaskAccepted=0)
+
+
+def _composition_prepare(request, retained):
+    if type(request) is dict and request.get('version') == NEWS_COMPOSITION_VERSION:
+        try:
+            return _news_document(request, retained)
+        except (KeyError, TypeError, IndexError, OverflowError) as error:
+            raise ValueError('news reference shape/type') from error
+    if type(request) is dict and request.get('version') == CONNECTED_COMPOSITION_VERSION:
+        return _connected_prepare(request, retained)
+    _fields(request, ('version', 'retentionContract', 'definition', 'now',
+                      'artifacts', 'bindings', 'checkBindings'))
+    _definition(request['definition'])
+    artifacts, held = _composition_artifacts(request['artifacts'], retained)
+    bindings = _composition_bindings(request['bindings'], artifacts,
+                                     request['definition']['inputVersion'])
+    return _composition_document(request, bindings), held
+
+
+def compose_daily_plan_data(request_raw, retained_artifacts):
+    """Return a bounded reference envelope, never embedded producer payloads.
+
+    retained_artifacts is a caller-owned dict of opaque IDs to immutable bytes;
+    no resolver callback, file access, or external call occurs. V1 retains opaque
+    references; V2 checks native JSON fields. The news variant calls fixed A pure
+    time/tone/summary/gate functions; it does not fetch or consult calendars.
+    None of these checks authenticates provider origin or grants adoption.
+    PLAN_REVIEW/OBSERVATION/RESEARCH checks can keep explicit DATA availability
+    and reach PENDING/COMPLETED. That is not producer eligibility acceptance.
+    Required news skips when unconnected or not established; the news variant can satisfy its
+    local DATA gate from complete mapped originals. Observation references remain.
+    """
+    document, held = _composition_prepare(_load(request_raw), retained_artifacts)
+    # Keep all supplied byte objects alive until the result has been serialized.
+    result = _dump(document)
+    return result
+
+
+def transition_composed_daily_plan_data(previous_raw, event_raw, retained_artifacts,
+                                        *, expected_previous_sha256):
+    """Recheck old references and replay the existing state machine.
+
+    INPUT_CHANGED keeps the old request and references. Existing expiry and
+    terminal priority remain; otherwise the plan becomes REASSESS_REQUIRED.
+    A new composition is a separate retained record.
+    The caller must preserve both; this function cannot release either edition.
+    expected_previous_sha256 must come from the caller's retained prior record,
+    not be recalculated from a replacement supplied as that original. This is
+    content-change detection, not authentication of the caller or producer.
+    """
+    expected, held, replay = _validated_composition(
+        previous_raw, retained_artifacts, expected_previous_sha256)
+    next_plan = transition_daily_plan_data(replay, event_raw)
+    expected['plan'] = _load(next_plan)
+    result = _dump(expected)
+    return result
+
+
+# V2 connects selected native output contracts. It does not execute producers.
+CONNECTED_COMPOSITION_VERSION = 'DAILY_PLAN_CONNECTED_COMPOSITION_CANDIDATE_V2'
+_CONSUMER_SOURCE = 'D8CA714D3366F089E3C14D161B8CBF503CCE91BEF8DDF33455A18368E26576C8'
+_PRICE_SOURCE = 'D378F06D82F64BCF4DF8C88F5BB16A197E9A9EE8A80C7ED224F95B663958EF9B'
+_COMPOSE_SOURCES['research'] = {
+    'research_journal_wire.research_snapshot':
+        '32108DD885FE5FE9CB0D75503BBEE0C15AC917E8E07DEC1AB88AF4688B29F69C'
+}
+_CONNECTIONS = {
+    'portfolio': ('portfolio_risk.portfolio_state', 'EXPLICIT_CONSUMER_JSON', _CONSUMER_SOURCE),
+    'journal': ('research_journal_wire.journal_snapshot', 'EXPLICIT_CONSUMER_JSON', _CONSUMER_SOURCE),
+    'research': ('research_journal_wire.research_snapshot', 'EXPLICIT_CONSUMER_JSON', _CONSUMER_SOURCE),
+    'candidate': ('portfolio_risk.batch', 'BATCH_ENCODED_CAPTURE_CANDIDATE_V1', _CONSUMER_SOURCE),
+    'px06': ('breakout_contract.build_bound_card', 'PX06_BOUND_CARD_AND_INPUT_PREIMAGE', _PRICE_SOURCE),
+}
+
+
+_CONNECTION_COMPONENTS = {
+    'costSourceManifest': '42405678C58983920888313C0F1DC0A5DCAFED8A286335C52A8DF82DD0309E3F',
+    'portfolioSourceManifest': 'F072BD61F58A08A8C817BE8128ACEBB7F99C0EDBE1B83D3853253B13510BEC8C',
+    'aSourceManifest': 'D27ABFE6EE2F7A4A5F5A0D8978FAC4CF1B91CF4F8A3C3EC747BC165D2FC94BA6',
+    'cost_model.pySource': '7804832B28712763FD9DB6FE3AC8C33641A825FCFC0FCFDC99E38DBF8258AC0E',
+    'portfolio_risk.pySource': 'ED194E61FF2DC7187B0D08A8EB4448FF44BBACA69D314AC1F3961FCB80149C72',
+    'observed_daily_contract.pySource': '0FE8C734B441911D774B9DA74CEE5CCEE94C4BF3C0DA72A03F922535FD185441',
+}
+_CONNECTION_ENGINE_SOURCES = {
+    'research_engine.py': '275471E821E72281D89E8EACCE49E1D2E26B07539552C807E0ED07D40C56147D',
+    'journal_contract.py': '8852F3B26E5794912EAFD79C0E8CDE248A0948C7E38E90F59576184A275362A9',
+    'evaluation_contract.py': '4FE6CE93C6645628D073CA759704379CCED9A48AD3CE12ACCE2CE106A2D5961C',
+}
+
+class _ProducerNumber:
+    """An unchanged JSON fractional token; never used as money or re-emitted."""
+    __slots__ = ('token',)
+
+    def __init__(self, token):
+        self.token = token
+
+
+def _producer_json(raw, *, fractional=False):
+    # MAX_BYTES belongs to DailyPlan envelopes, not retained producer originals.
+    # No new payload size/depth/rounding rule is imposed here.
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs,
+            parse_float=_ProducerNumber if fractional else _reject_number,
+            parse_constant=_reject_number)
+    except (UnicodeError, RecursionError) as error:
+        raise ValueError('producer UTF8 JSON') from error
+
+
+# Web portability overlay. Reuse the strict producer hooks per exact array
+# element, avoiding a full decoded Unicode copy for a complete news list.
+_NEWS_LIST_START = re.compile(rb'[ \t\r\n]*\[')
+_NEWS_LIST_SPACE = re.compile(rb'[ \t\r\n]*')
+_NEWS_LIST_STRUCT = re.compile(rb'[{}\[\],"]')
+
+
+def _web_news_rows(raw, start, retain_extra=True):
+    values = []
+    view = memoryview(raw)
+    stack = []
+    index = start
+    while token := _NEWS_LIST_STRUCT.search(raw, index):
+        offset, kind = token.start(), raw[token.start()]
+        index = offset + 1
+        if kind == 34:  # Skip string contents, not their validation.
+            while (end := raw.find(b'"', index)) >= 0:
+                # The quote is escaped only after an odd-length run of
+                # backslashes immediately preceding it. The actual element
+                # decode (not this boundary scan) validates all escapes.
+                slash = end
+                while slash > index and raw[slash - 1] == 92:
+                    slash -= 1
+                index = end + 1
+                if (end - slash) % 2 == 0:
+                    break
+            else:
+                return None
+        elif kind in (91, 123):  # [ or {
+            stack.append(93 if kind == 91 else 125)
+            # Use the original parser for unusually deep documents.
+            if len(stack) > 64:
+                return None
+        elif kind in (93, 125) and stack:
+            if kind != stack.pop():
+                return None
+        elif not stack and kind in (44, 93):  # , or outer ]
+            if kind == 93 and _NEWS_LIST_SPACE.fullmatch(raw, start, offset):
+                if values:
+                    return None  # Trailing comma.
+            else:
+                row = json.loads(str(view[start:offset], 'utf-8'),
+                    object_pairs_hook=_pairs, parse_float=_ProducerNumber,
+                    parse_constant=_reject_number)
+                if not retain_extra and type(row) is dict:
+                    # Only complete-list references from this news binding
+                    # can observe extra values. The caller proves none exist.
+                    values.append({key: row[key] for key in _NEWS_NATIVE_FIELDS if key in row})
+                else:
+                    values.append(row)
+                del row
+            if kind == 93:
+                return values if _NEWS_LIST_SPACE.fullmatch(raw, index) else None
+            start = index
+        elif kind == 125 and not stack:
+            return None
+    return None
+
+
+def _web_news_list(raw, retain_extra=True):
+    match = _NEWS_LIST_START.match(raw) if len(raw) >= (1 << 20) else None
+    if match:
+        try:
+            result = _web_news_rows(raw, match.end(), retain_extra)
+        except (ValueError, RecursionError):
+            # Release partial rows before running the original decoder, so it
+            # keeps original error ordering/messages and Unicode validation.
+            result = None
+        if result is not None:
+            return result
+    return _producer_json(raw, fractional=True)
+
+
+def _pointer(document, pointer):
+    """Resolve an exact JSON Pointer; no wildcards, attribute access or eval."""
+    if type(pointer) is not str or not pointer.startswith('/'):
+        raise ValueError('exact producer JSON Pointer required')
+    value = document
+    for token in pointer[1:].split('/'):
+        index = 0
+        while index < len(token):
+            if token[index] == '~':
+                if index + 1 == len(token) or token[index + 1] not in '01':
+                    raise ValueError('invalid JSON Pointer escape')
+                index += 1
+            index += 1
+        key = token.replace('~1', '/').replace('~0', '~')
+        if type(value) is dict and key in value:
+            value = value[key]
+        elif (type(value) is list and key.isascii() and key.isdigit()
+              and (key == '0' or not key.startswith('0')) and int(key) < len(value)):
+            value = value[int(key)]
+        else:
+            raise ValueError('producer field missing: ' + pointer)
+    return value
+
+
+def _native_fields(value, required):
+    if type(value) is not dict or not set(required) <= set(value):
+        raise ValueError('producer fields missing')
+
+
+def _native_status(value, allowed):
+    if type(value) is not str or value not in allowed:
+        raise ValueError('producer status')
+    return value
+
+
+def _native_false(document, names):
+    if any(document.get(name) is not False for name in names):
+        raise ValueError('producer authority cannot be promoted')
+
+
+def _producer_time(value):
+    # Producer timestamps keep their own contract; the plan's 128-character
+    # identifier bound does not apply to retained native JSON.
+    if type(value) is not str:
+        raise ValueError('producer aware timestamp')
+    try:
+        result = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if result.tzinfo is None or result.utcoffset() is None:
+            raise ValueError('producer aware timestamp')
+        return result.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as error:
+        raise ValueError('producer aware timestamp') from error
+
+
+def _consumer_projection(binding, source, output, input_sha256, now):
+    role = binding['role']
+    operation = 'portfolio_state' if role == 'portfolio' else role
+    _fields(source, ('version', 'requestId', 'operation', 'decisionAt',
+                     'snapshotHash', 'components', 'snapshot'))
+    _fields(output, ('version', 'requestId', 'operation', 'decisionAt', 'snapshotHash',
+        'rawBodyHash', 'components', 'authority', 'sourceContract', 'metadata',
+        'inputSnapshot', 'result', 'observationNumericBasis', 'ordersAuthorized',
+        'executableQuantity'))
+    canonical = lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True,
+        separators=(',', ':'), allow_nan=False).encode('utf-8')
+    if source['components'] != _CONNECTION_COMPONENTS:
+        raise ValueError('consumer declared component contract')
+    for key in ('version', 'requestId', 'operation', 'snapshotHash', 'components'):
+        if canonical(source[key]) != canonical(output[key]):
+            raise ValueError('consumer input/output identity')
+    if (source['version'] != 'ZEN_EXPLICIT_RESEARCH_V1' or source['operation'] != operation
+            or output['rawBodyHash'] != input_sha256
+            or source['snapshotHash'] != _hash(canonical(source['snapshot']))
+            or canonical(source['snapshot']) != canonical(output['inputSnapshot'])
+            or _producer_time(source['decisionAt']) != _producer_time(output['decisionAt'])
+            or _producer_time(output['decisionAt']) > now):
+        raise ValueError('consumer request/snapshot/time binding')
+    if (output['authority'] != 'USER_ASSERTED'
+            or output['sourceContract'] != 'PROPOSED_NOT_OWNER_ADOPTED'
+            or output['executableQuantity'] is not None
+            or output['observationNumericBasis'] is not None):
+        raise ValueError('consumer authority contract')
+    _native_false(output, ('ordersAuthorized',))
+    snapshot, result = source['snapshot'], output['result']
+    _native_fields(result, ('status',))
+    for flag in ('ordersAuthorized', 'executionAuthorized', 'evaluationAccepted',
+                 'performanceAccepted', 'automaticChangesAuthorized', 'persistenceExecuted'):
+        if flag in result:
+            _native_false(result, (flag,))
+    meta = snapshot['portfolio']['metadata'] if role == 'portfolio' else snapshot['metadata']
+    if canonical(meta) != canonical(output['metadata']):
+        raise ValueError('consumer metadata binding')
+    refs = ['/version', '/snapshotHash', '/rawBodyHash', '/components',
+            '/decisionAt', '/metadata', '/inputSnapshot', '/result']
+    if result['status'] == 'UNKNOWN':
+        return 'UNKNOWN', 'UNKNOWN', refs, 'SUPPLIED_RESULT_UNKNOWN'
+    if role in ('research', 'journal') and snapshot.get('engineSources') != _CONNECTION_ENGINE_SOURCES:
+        raise ValueError('declared research/journal engine contract')
+    if role == 'portfolio':
+        _native_status(result['status'], ('KNOWN',))
+        _native_false(result, ('ordersAuthorized',))
+        _native_fields(result, ('cash', 'exposures', 'remainingRisk', 'observationStatuses'))
+        for name in ('cash', 'remainingRisk'):
+            _money_text(result[name])
+        _fields(result['exposures'], ('assets', 'sectors', 'currencies'))
+        for amounts in result['exposures'].values():
+            if type(amounts) is not dict:
+                raise ValueError('portfolio exposures')
+            for amount in amounts.values():
+                _money_text(amount)
+        refs += ['/result/cash', '/result/remainingRisk', '/result/exposures',
+                 '/result/observationStatuses', '/inputSnapshot/portfolio/asOf']
+    elif role == 'journal':
+        _native_status(result['status'], ('ANALYSIS_ONLY', 'IMMUTABLE_APPEND_PROPOSAL_NOT_SAVED'))
+        _native_false(result, ('ordersAuthorized', 'automaticChangesAuthorized', 'persistenceExecuted'))
+        _native_fields(result, ('revisions', 'observations', 'actualFillAuthority'))
+        if (type(result['revisions']) is not list
+                or result['actualFillAuthority'] != 'CALLER_ASSERTED_NOT_EXTERNALLY_VERIFIED'):
+            raise ValueError('journal output contract')
+        for revision in result['revisions']:
+            _fields(revision, ('payload', 'digest'))
+            payload = revision['payload']
+            encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'),
+                                 allow_nan=False).encode('utf-8')
+            if (type(payload) is not dict or payload.get('schema') != 'zen.journal-revision/2-draft'
+                    or revision['digest'] != hashlib.sha256(encoded).hexdigest()):
+                raise ValueError('journal revision digest/schema')
+        refs += ['/result/revisions', '/result/observations', '/inputSnapshot/history']
+    else:
+        _native_status(result['status'], ('COMPLETED_FIXED', 'EXPIRED', 'CANCELLED', 'PARTIAL_UNKNOWN'))
+        _native_false(result, ('executionAuthorized', 'evaluationAccepted'))
+        evidence, controls = snapshot['evidence'], snapshot['controls']
+        if snapshot.get('costs') is None or snapshot.get('initialCash') is None:
+            raise ValueError('research result contradicts missing cost/cash')
+        for native, origin in (('snapshotId', 'snapshot_id'), ('generation', 'generation'),
+                               ('sourceVersion', 'source_version'), ('calendarVersion', 'calendar_version')):
+            if result.get(native) != evidence[origin]:
+                raise ValueError('research evidence identity')
+        if 'trialPacket' in result:
+            _native_false(result['trialPacket'], ('performanceAccepted',))
+            _native_false(result['trialPacket']['split'], ('independentPerformanceAccepted',))
+        if (result.get('version') != 'zen.fixed-research/4-candidate'
+                or result.get('runId') != controls['run_id']
+                or type(result.get('trialCount')) is not int
+                or result['trialCount'] != controls['trial_count']
+                or result.get('strategyVersion') != snapshot['strategy']['name']
+                or result.get('range') != [controls['start_index'], controls['end_index']]):
+            raise ValueError('research run identity')
+        refs += ['/result/version', '/result/strategyVersion', '/result/generation',
+                 '/result/sourceVersion', '/result/calendarVersion', '/result/metrics',
+                 '/result/trades', '/inputSnapshot/evidence', '/inputSnapshot/controls']
+        if result['status'] != 'COMPLETED_FIXED':
+            return 'UNKNOWN', result['status'], refs, 'RESEARCH_NOT_COMPLETED'
+    return 'AVAILABLE', result['status'], refs, None
+
+
+def _money_text(value):
+    # consumer.encode(Decimal) uses exact fixed-point strings, never floats.
+    if type(value) is not str or not value or not value.isascii():
+        raise ValueError('exact nonnegative money string')
+    unsigned = value[1:] if value.startswith('-') else value
+    parts = unsigned.split('.')
+    if (len(parts) > 2 or any(not part.isdigit() for part in parts)
+            or (value.startswith('-') and any(char not in '0.' for char in unsigned))):
+        raise ValueError('exact nonnegative money string')
+
+
+def _batch_projection(source, output, now):
+    # New capture boundary: encode({'portfolio': asdict(portfolio),
+    # 'candidates': [asdict(c) for c in candidates]}) and encode(batch_result),
+    # using consumer.encode. This is NOT an existing producer wire.
+    _fields(source, ('portfolio', 'candidates'))
+    _native_fields(source['portfolio'], ('asof', 'evaluated_at', 'constraints'))
+    if type(source['candidates']) is not list:
+        raise ValueError('captured batch inputs')
+    _native_fields(output, ('status', 'candidates', 'reservations'))
+    _native_false(output, ('ordersAuthorized',))
+    status = _native_status(output['status'], ('UNKNOWN', 'HELD_LIMIT_BREACH', 'FIXED_BATCH_RESERVATIONS'))
+    if type(output['candidates']) is not list or len(output['candidates']) != len(source['candidates']):
+        raise ValueError('batch row correspondence')
+    identities, priorities = set(), []
+    if status != 'UNKNOWN':
+        portfolio = source['portfolio']
+        if (portfolio['evaluated_at'] is None or _producer_time(portfolio['asof']) >
+                _producer_time(portfolio['evaluated_at']) or _producer_time(portfolio['evaluated_at']) > now):
+            raise ValueError('known batch time binding')
+    for candidate, row in zip(source['candidates'], output['candidates']):
+        _native_fields(candidate, ('asset', 'priority', 'asof', 'observation_status'))
+        _native_fields(row, ('asset', 'quantity', 'status', 'observationStatus'))
+        _native_false(row, ('ordersAuthorized',))
+        if (type(candidate['asset']) is not str or candidate['asset'] in identities
+                or row['asset'] != candidate['asset']
+                or row['observationStatus'] != candidate['observation_status']):
+            raise ValueError('batch input/output observation identity')
+        identities.add(candidate['asset'])
+        if type(candidate['priority']) is not int or candidate['priority'] < 0:
+            raise ValueError('explicit batch priority')
+        priorities.append(candidate['priority'])
+        if 'priority' in row and (type(row['priority']) is not int or row['priority'] != candidate['priority']):
+            raise ValueError('batch priority correspondence')
+        row_status = _native_status(row['status'], ('UNKNOWN', 'WAIT', 'RESERVED_FIXED_LIMITS'))
+        quantity = row['quantity']
+        if ((row_status == 'UNKNOWN' and quantity is not None)
+                or (row_status == 'WAIT' and (type(quantity) is not int or quantity != 0))
+                or (row_status == 'RESERVED_FIXED_LIMITS' and
+                    (type(quantity) is not int or quantity <= 0))):
+            raise ValueError('batch quantity/status distinction')
+        if status == 'FIXED_BATCH_RESERVATIONS' and row_status == 'UNKNOWN':
+            raise ValueError('batch aggregate status')
+        if status == 'HELD_LIMIT_BREACH' and row_status != 'WAIT':
+            raise ValueError('held breach must wait')
+        if row_status == 'RESERVED_FIXED_LIMITS':
+            _native_fields(row, ('cashReserved', 'riskReserved', 'costResult'))
+            _money_text(row['cashReserved']); _money_text(row['riskReserved'])
+            if (_producer_time(candidate['asof']) != _producer_time(source['portfolio']['asof'])
+                    or type(row['costResult'].get('quantity')) is not int
+                    or row['costResult']['quantity'] != quantity):
+                raise ValueError('batch reservation correspondence')
+    if len(set(priorities)) != len(priorities) or priorities != sorted(priorities):
+        raise ValueError('unique ordered batch priorities')
+    if ((status == 'HELD_LIMIT_BREACH' and output['reservations'] is not None)
+            or (status == 'FIXED_BATCH_RESERVATIONS' and type(output['reservations']) is not dict)):
+        raise ValueError('batch reservation status')
+    return ('UNKNOWN' if status == 'UNKNOWN' else 'AVAILABLE'), status, [
+        '/status', '/candidates', '/reservations'], None
+
+
+def _px06_projection(source, output, input_sha256, definition, now):
+    # Input is the exact UTF8 preimage used by evidence_snapshot.input_hash.
+    # Fractions remain lexical tokens, outside the float-free DailyPlan envelope.
+    if type(source) is not list or len(source) != 6:
+        raise ValueError('PX06 calculation preimage')
+    _native_fields(output, ('schema_version', 'entry_version', 'strategy_version',
+        'source_context', 'captured_at', 'as_of', 'report', 'availability',
+        'candidate', 'candidate_reasons', 'verification', 'analysis_invalidation'))
+    report = output['report']
+    _native_fields(report, ('input_hash', 'contract_version', 'generation_id',
+        'instrument', 'strategy_version', 'as_of', 'monthly', 'weekly', 'daily',
+        'cross', 'input_issues', 'calculation_version'))
+    snapshot = source[1]
+    if type(snapshot) is not dict or type(source[2]) is not dict:
+        raise ValueError('PX06 input snapshot/time')
+    context = output['source_context']
+    if (type(context) is not list or len(context) != 8
+            or context[3] != definition['market']
+            or source[0] != 'B-breakout-composition-candidate-3'
+            or report['calculation_version'] != source[0]
+            or report['input_hash'] != input_sha256.lower()
+            or output['schema_version'] != 'B-breakout-bound-card-candidate-3'
+            or output['entry_version'] != 'B-breakout-bound-entry-candidate-3'
+            or output['strategy_version'] != 'B-breakout-linear-3x2-atr14-candidate-3'
+            or source[3] != output['strategy_version']
+            or report['strategy_version'] != output['strategy_version']):
+        raise ValueError('PX06 input/source/market binding')
+    for position, name in ((0, 'contract_version'), (1, 'generation_id'), (2, 'instrument')):
+        if context[position] != snapshot.get(name) or report[name] != snapshot.get(name):
+            raise ValueError('PX06 native edition identity')
+    if (context[3] != snapshot.get('market') or context[4] != snapshot.get('currency')
+            or context[5] != snapshot.get('source')
+            or context[6] != snapshot['weekly_calendar']['version']
+            or context[7] != snapshot['monthly_calendar']['version']
+            or _producer_time(snapshot['captured_at']['$datetime_utc']) != _producer_time(output['captured_at'])
+            or _producer_time(output['captured_at']) > _producer_time(output['as_of']) or
+            _producer_time(source[2].get('$datetime_utc')) != _producer_time(output['as_of'])
+            or _producer_time(output['as_of']) != _producer_time(report['as_of'])
+            or _producer_time(output['as_of']) > now):
+        raise ValueError('PX06 observed time/market')
+    statuses = [_native_status(report[name]['status'], ('PASS', 'FAIL', 'UNKNOWN'))
+                for name in ('monthly', 'weekly', 'daily', 'cross')]
+    issues = report['input_issues']
+    if type(issues) is not list:
+        raise ValueError('PX06 input issues')
+    availability = 'UNAVAILABLE' if issues else 'PARTIAL' if 'UNKNOWN' in statuses else 'READY'
+    if (output['availability'] != availability
+            or output['candidate'] != ('BLOCKED' if issues else 'WAIT')
+            or output['candidate_reasons'] != ['FUNDING_COST_RISK_NOT_EVALUATED', *issues]
+            or output['verification'] != dict(software='NOT_EXECUTED', backtest='NOT_VERIFIED',
+                                             forward='NOT_VERIFIED', A1_B1_contract='NOT_ACCEPTED')):
+        raise ValueError('PX06 observation cannot grant eligibility')
+    refs = ['/schema_version', '/entry_version', '/strategy_version', '/source_context',
+        '/captured_at', '/as_of', '/report', '/line', '/candidate',
+        '/candidate_reasons', '/verification', '/analysis_invalidation']
+    observation = 'AVAILABLE' if statuses[3] != 'UNKNOWN' else 'UNKNOWN'
+    return ('AVAILABLE' if availability == 'READY' else 'UNKNOWN'), observation, refs
+
+
+def _connection_binding(connection, bindings, artifacts, seen=()):
+    _fields(connection, ('bindingId', 'format', 'inputRef', 'outputRef', 'codecSourceRef'))
+    identifier = _text(connection['bindingId'])
+    if identifier not in bindings or identifier in seen:
+        raise ValueError('unique connected binding')
+    binding = bindings[identifier]
+    entry, format_name, codec_sha = _CONNECTIONS[binding['role']]
+    input_ref, output_ref = connection['inputRef'], connection['outputRef']
+    codec_ref = connection['codecSourceRef']
+    if (binding['entryPoint'] != entry or connection['format'] != format_name
+            or input_ref not in binding['inputRefs'] or output_ref not in binding['outputRefs']
+            or codec_ref not in artifacts or artifacts[codec_ref]['sha256'] != codec_sha):
+        raise ValueError('producer codec/source/reference')
+    return binding
+
+
+def _connected_prepare(request, retained):
+    try:
+        return _connected_document(request, retained)
+    except (KeyError, TypeError, IndexError, OverflowError) as error:
+        raise ValueError('producer connection shape/type') from error
+
+
+def _connected_document(request, retained):
+    _fields(request, ('version', 'retentionContract', 'definition', 'now',
+                      'artifacts', 'bindings', 'checkBindings', 'connections'))
+    base = {key: value for key, value in request.items() if key != 'connections'}
+    base['version'] = COMPOSITION_VERSION
+    _definition(base['definition'])
+    artifacts, held = _composition_artifacts(base['artifacts'], retained)
+    # Subsequent decoding uses the verified byte objects, not a second lookup
+    # through the caller's mutable retention dictionary.
+    verified = {item['id']: raw for item, raw in zip(base['artifacts'], held)}
+    bindings = _composition_bindings(base['bindings'], artifacts, base['definition']['inputVersion'])
+    document = _composition_document(base, bindings)
+    connections = request['connections']
+    if type(connections) is not list:
+        raise ValueError('explicit producer connections')
+    # Count possible later uses without validating them early. Invalid later
+    # declarations still fail at their original position, after earlier facts.
+    uses, decoded = {}, {}
+    for item in connections:
+        if type(item) is dict:
+            policy = item.get('format') == 'PX06_BOUND_CARD_AND_INPUT_PREIMAGE'
+            for name in ('inputRef', 'outputRef'):
+                ref = item.get(name)
+                if type(ref) is str and ref in verified:
+                    key = (ref, policy)
+                    uses[key] = uses.get(key, 0) + 1
+    def read_document(ref, fractional):
+        key = (ref, fractional)
+        if key in decoded:
+            value = decoded[key]
+        else:
+            value = _producer_json(verified[ref], fractional=fractional)
+        uses[key] -= 1
+        if uses[key]:
+            decoded[key] = value
+        else:
+            decoded.pop(key, None)
+        return value
+    facts = {}
+    for connection in connections:
+        binding = _connection_binding(connection, bindings, artifacts, facts)
+        identifier = binding['id']
+        input_ref, output_ref = connection['inputRef'], connection['outputRef']
+        fractional = binding['role'] == 'px06'
+        source = read_document(input_ref, fractional)
+        output = read_document(output_ref, fractional)
+        if binding['role'] == 'px06':
+            availability, observation, refs = _px06_projection(
+                source, output, artifacts[input_ref]['sha256'], base['definition'], _time(base['now']))
+            status, reason = output['availability'], None
+        elif binding['role'] == 'candidate':
+            availability, status, refs, reason = _batch_projection(source, output, _time(base['now']))
+            observation = 'UNKNOWN'
+        else:
+            availability, status, refs, reason = _consumer_projection(
+                binding, source, output, artifacts[input_ref]['sha256'], _time(base['now']))
+            observation = 'UNKNOWN'
+        for pointer in refs:
+            _pointer(output, pointer)
+        for field in binding['fieldRefs']:
+            if field['artifactRef'] not in (input_ref, output_ref):
+                raise ValueError('field must belong to this connection')
+            _pointer(source if field['artifactRef'] == input_ref else output, field['field'])
+        facts[identifier] = dict(bindingId=identifier, role=binding['role'],
+            inputRef=input_ref, outputRef=output_ref, format=connection['format'], nativeStatus=status,
+            reviewAvailability=availability, observationAvailability=observation, reason=reason,
+            nativeFieldRefs=[dict(artifactRef=output_ref, field=p) for p in refs],
+            inputLinkage=('CALLER_CAPTURE_NO_PRODUCER_INPUT_DIGEST' if binding['role'] == 'candidate'
+                else 'PRODUCER_INPUT_HASH_PREIMAGE' if fractional else 'PRODUCER_REQUEST_SNAPSHOT_DIGESTS'),
+            suppliedFieldMeanings='CALLER_LABELS_ONLY', executionProven=False,
+            freshness='NOT_EVALUATED', performanceAccepted=False,
+            tradeEligibilityAccepted=False, ordersAuthorized=False)
+    # Amend the one existing plan, instead of dumping/loading a second copy.
+    # Only availability and state change; all IDs/history/terminal rules remain.
+    declarations = {item['checkId']: item for item in base['checkBindings']}
+    for check, assessment in zip(document['plan']['definition']['checks'],
+                                 document['checkAssessments']):
+        entry = declarations[check['id']]
+        selected = [facts.get(identifier) for identifier in entry['bindingIds']]
+        reasons = assessment['reasons']
+        for fact in selected:
+            if fact is None:
+                reasons.append('PRODUCER_OUTPUT_NOT_CONNECTED')
+            elif entry['purpose'] == 'OBSERVATION':
+                if fact['observationAvailability'] != 'AVAILABLE':
+                    reasons.append('OBSERVATION_NOT_AVAILABLE')
+            elif entry['purpose'] == 'RESEARCH' and fact['role'] not in ('research', 'journal'):
+                reasons.append('RESEARCH_OUTPUT_NOT_CONNECTED')
+            elif fact['reviewAvailability'] != 'AVAILABLE':
+                reasons.append(fact['reason'] or 'PRODUCER_VALUE_UNKNOWN')
+        available = assessment['effectiveAvailability']
+        if reasons and available == 'AVAILABLE':
+            available = 'UNKNOWN'
+        check['availability'] = available
+        assessment.update(disposition='SKIP' if entry['newsRequired'] else
+            'WAIT' if available != 'AVAILABLE' else 'REVIEW',
+            reasons=list(dict.fromkeys(reasons)), effectiveAvailability=available,
+            producerFactsInterpreted=bool(selected) and all(fact is not None for fact in selected))
+    document['plan']['state'] = _state(document['plan']['definition'], _time(base['now']), [])
+    document.update(version=CONNECTED_COMPOSITION_VERSION, request=request,
+        producerFacts=list(facts.values()),
+        producerFieldProjection='CONNECTED_OUTPUT_SUBSET_NOT_EXECUTION_PROOF',
+        inputEditionAuthority='EXACT_RETAINED_INPUTS_CALLER_DECLARED_PLAN_EDITION',
+        availabilityAuthority='DECLARED_DATA_CHECK_CONSTRAINED_BY_SUPPLIED_PRODUCER_FACTS')
+    return document, held
+
+
+def compose_from_explicit_consumer(request_raw, retained_artifacts, *, producer_bindings, now):
+    """Create fresh retained outputs with the existing pure consumer, then compose.
+
+    Install this module as zen_explicit.daily_plan_data alongside the unchanged,
+    pinned consumer package. The existing managed loader must bind that closure;
+    artifact hashes here do not attest which Python module was loaded.
+
+    request_raw is a V2 template: omit descriptors/bytes for output IDs selected
+    in producer_bindings. Existing inputs/sources and other outputs remain exact.
+    The caller owns retained_artifacts; successful new outputs are added, never
+    replaced or removed, including when a later producer or composition fails.
+    No I/O, jobs, retry, owner recovery, adoption, or order path is added.
+    """
+    request = _load(request_raw)
+    news = type(request) is dict and request.get('version') == NEWS_COMPOSITION_VERSION
+    _fields(request, ('version', 'retentionContract', 'definition', 'now',
+                      'artifacts', 'bindings', 'checkBindings', 'connections')
+                      + (('newsConnections',) if news else ()))
+    if request['version'] not in (CONNECTED_COMPOSITION_VERSION, NEWS_COMPOSITION_VERSION):
+        raise ValueError('connected composition template')
+    if (type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None
+            or _time(request['now']) != now.astimezone(timezone.utc)):
+        raise ValueError('one explicit caller reference time')
+    if (type(producer_bindings) is not tuple or not producer_bindings
+            or any(type(value) is not str for value in producer_bindings)
+            or len(set(producer_bindings)) != len(producer_bindings)):
+        raise ValueError('ordered unique producer bindings')
+    _definition(request['definition'])
+    artifacts, held = _composition_artifacts(request['artifacts'], retained_artifacts)
+    verified = {item['id']: raw for item, raw in zip(request['artifacts'], held)}
+    connections = request['connections']
+    if type(connections) is not list:
+        raise ValueError('explicit producer connections')
+    indexed = {}
+    for connection in connections:
+        _fields(connection, ('bindingId', 'format', 'inputRef', 'outputRef', 'codecSourceRef'))
+        identifier = _text(connection['bindingId'])
+        if identifier in indexed:
+            raise ValueError('unique connected binding')
+        indexed[identifier] = connection
+    for identifier in producer_bindings:
+        if identifier not in indexed:
+            raise ValueError('declared producer binding')
+        output_ref = _text(indexed[identifier]['outputRef'])
+        if output_ref in artifacts or output_ref in retained_artifacts:
+            raise ValueError('new producer output identities required')
+        # Reference preflight only: no placeholder bytes are published or used
+        # as producer data. The real descriptor is generated after consume.
+        artifacts[output_ref] = dict(id=output_ref, bytes=0, sha256='0' * 64)
+    bindings = _composition_bindings(request['bindings'], artifacts,
+                                     request['definition']['inputVersion'])
+    for connection in connections:
+        _connection_binding(connection, bindings, artifacts)
+    for identifier in producer_bindings:
+        binding = bindings[identifier]
+        if (binding['role'] not in ('portfolio', 'journal', 'research')
+                or indexed[identifier]['inputRef'] not in verified):
+            raise ValueError('fixed existing consumer request required')
+    base = {key: value for key, value in request.items()
+            if key not in ('connections', 'newsConnections')}
+    base['version'] = COMPOSITION_VERSION
+    _composition_declarations(base, bindings)
+
+    # Lazy import of the actual, unchanged producer. No injected producer or
+    # self-asserted "validation passed" flag can replace its full request checks.
+    from .consumer import consume, canonical
+    for identifier in producer_bindings:
+        connection, binding = indexed[identifier], bindings[identifier]
+        input_ref, output_ref = connection['inputRef'], connection['outputRef']
+        result = consume(verified[input_ref], now=now)
+        expected_operation = 'portfolio_state' if binding['role'] == 'portfolio' else binding['role']
+        if result['operation'] != expected_operation:
+            raise ValueError('producer operation/binding')
+        output = canonical(result)
+        del result
+        # Preserve an existing identity even if another caller added it after
+        # preflight. The external retention owner still controls its lifetime.
+        if retained_artifacts.setdefault(output_ref, output) is not output:
+            raise ValueError('new producer output identity changed')
+        verified[output_ref] = output
+        request['artifacts'].append(dict(id=output_ref, bytes=len(output), sha256=_hash(output)))
+    return compose_daily_plan_data(_dump(request), verified)
+
+
+# News capture is an explicit adapter-candidate contract, not an A producer schema.
+NEWS_COMPOSITION_VERSION = 'DAILY_PLAN_NEWS_REFERENCE_CANDIDATE_V4'
+_NEWS_CAPTURE = 'DAILY_PLAN_NEWS_INPUT_CAPTURE_CANDIDATE_V2'
+_NEWS_SERVICE_SHA = '138CCBE5ED8F5175976CB0C1643905FA677BA9902644B1E017510A5A35CE3523'
+_NEWS_GATE_SHA = '55340B4F6F4333318873FD94F193922D99F5E5B17C8A5ADB3E5AAFC75CF6EFC8'
+_COMPOSE_SOURCES['news'] = {'material_event_service.summarize_material_items': _NEWS_SERVICE_SHA}
+_NEWS_LISTS = ('news_items', 'disclosure_items', 'earnings_items')
+_NEWS_CORE_FIELDS = ('title', 'source', 'publishedAt', 'retrievedAt', 'originalDocumentUrl')
+_NEWS_FIELDS = _NEWS_CORE_FIELDS + ('sourceKind', 'eventAt', 'eventId', 'corrects', 'duplicateOf')
+_NEWS_NATIVE_FIELDS = ('title', 'source', 'url', 'publishedAt', 'ageDays',
+    'decisionEligible', 'tone', 'kind', 'sourceKind', 'publisher', 'sourceHost',
+    'retrievedAt', 'originalDocumentUrl')
+_NEWS_POLICIES = ('REFERENCE_CONFIRMATION', 'A_JP_CURRENT_DAY_OFFICIAL_MATERIAL')
+
+
+def _news_projection(connection, binding, verified, artifacts, definition, now):
+    """Check complete retained normalized lists and original-field references.
+    No provider call, calendar lookup, material_item/decision_window call, or
+    truth inference from a source hash. Missing semantic mappings stay unknown.
+    """
+    _fields(connection, ('bindingId', 'captureRef', 'gateSourceRef', 'gatePolicy'))
+    capture_ref, gate_ref = connection['captureRef'], connection['gateSourceRef']
+    policy = connection['gatePolicy']
+    if type(policy) is not str or policy not in _NEWS_POLICIES:
+        raise ValueError('explicit news requirement policy')
+    if (binding['role'] != 'news' or type(capture_ref) is not str
+            or capture_ref not in binding['inputRefs'] or type(gate_ref) is not str
+            or gate_ref not in artifacts or artifacts[gate_ref]['sha256'] != _NEWS_GATE_SHA):
+        raise ValueError('news capture/gate reference')
+    capture = _producer_json(verified[capture_ref])
+    _fields(capture, ('schema', 'inputVersion', 'now', 'inputCutoff', 'market',
+                     'lists', 'origins'))
+    if (capture['schema'] != _NEWS_CAPTURE
+            or capture['inputVersion'] != definition['inputVersion']
+            or _producer_time(capture['now']) != now
+            or capture['market'] != definition['market']):
+        raise ValueError('news capture edition/time/market')
+    cutoff = _producer_time(capture['inputCutoff'])
+    if cutoff > now:
+        raise ValueError('news cutoff after reference time')
+    _fields(capture['lists'], _NEWS_LISTS)
+    if type(capture['origins']) is not list:
+        raise ValueError('news origin list')
+    from . import material_event_service as material
+    from .material_entry_policy import has_current_day_official_material
+    slots, eligible, originals, reasons = {}, set(), {capture_ref: capture}, []
+    excluded_count = 0
+    relation_reasons, notes, raw_refs, ambiguous_urls = [], [], [], set()
+    field_artifacts = {field['artifactRef'] for field in binding['fieldRefs']}
+    for name in _NEWS_LISTS:
+        ref = capture['lists'][name]
+        if type(ref) is not str or ref not in binding['outputRefs']:
+            raise ValueError('news complete list reference')
+        values = originals.get(ref)
+        if values is None:
+            # Origin mappings cannot point at output lists. Preserve all
+            # parsed fields when an explicit pointer can observe them.
+            values = _web_news_list(verified[ref], retain_extra=ref in field_artifacts)
+            originals[ref] = values
+        if type(values) is not list:
+            raise ValueError('news complete list')
+        for index, item in enumerate(values):
+            # Official disclosure output preserves extra provider fields.
+            _native_fields(item, _NEWS_NATIVE_FIELDS)
+            if (any(type(item[key]) is not str for key in
+                    ('title', 'source', 'url', 'tone', 'kind', 'sourceKind',
+                     'publisher', 'sourceHost', 'originalDocumentUrl'))
+                    or not item['title'].strip() or not item['source'].strip()
+                    or type(item['decisionEligible']) is not bool
+                    or any(item[key] is not None and type(item[key]) is not str
+                           for key in ('publishedAt', 'retrievedAt'))):
+                raise ValueError('news normalized item shape')
+            if item['tone'] != material.material_tone(item['title']):
+                raise ValueError('news normalized tone changed')
+            expected_age = material.material_age_days(item['publishedAt'], now=now)
+            if type(item['ageDays']) is not type(expected_age) or item['ageDays'] != expected_age:
+                raise ValueError('news normalized age changed')
+            usable = True
+            for key in ('publishedAt', 'retrievedAt'):
+                try:
+                    stamp = _producer_time(item[key])
+                except ValueError:
+                    reasons.append('NEWS_' + key.upper() + '_UNCONFIRMED')
+                    usable = False
+                else:
+                    if stamp > (cutoff if key == 'publishedAt' else now):
+                        usable = False
+            slots[(name, index)] = item
+            if usable:
+                eligible.add((name, index))
+            else:
+                excluded_count += 1
+    if len(capture['origins']) != len(slots):
+        raise ValueError('one origin mapping per complete news item')
+    seen, records = set(), {}
+    for origin in capture['origins']:
+        _native_fields(origin, ('list', 'index', 'originalRef', 'fields'))
+        if set(origin) - {'list', 'index', 'originalRef', 'fields', 'rawOriginal'}:
+            raise ValueError('news origin mapping fields')
+        if type(origin['list']) is not str or type(origin['index']) is not int:
+            raise ValueError('news origin position')
+        position = (origin['list'], origin['index'])
+        if position not in slots or position in seen:
+            raise ValueError('unique complete news origin position')
+        seen.add(position)
+        item = slots[position]
+        _native_fields(origin['fields'], _NEWS_CORE_FIELDS)
+        if set(origin['fields']) - set(_NEWS_FIELDS):
+            raise ValueError('news origin semantic field')
+        ref = origin['originalRef']
+        if ref is None:
+            reasons.append('NEWS_ORIGINAL_UNCONFIRMED')
+            continue
+        if (type(ref) is not str or ref not in binding['inputRefs']
+                or ref == capture_ref or ref in binding['outputRefs']
+                or ref in (binding['sourceRef'], gate_ref)):
+            raise ValueError('news original reference')
+        if ref not in originals:
+            originals[ref] = _producer_json(verified[ref], fractional=True)
+        raw_link = origin.get('rawOriginal')
+        if raw_link is not None:
+            _fields(raw_link, ('artifactRef', 'sha256Pointer'))
+            raw_ref = raw_link['artifactRef']
+            if (type(raw_ref) is not str or raw_ref not in binding['inputRefs']
+                    or raw_ref in binding['outputRefs']
+                    or raw_ref in (ref, capture_ref, binding['sourceRef'], gate_ref)):
+                raise ValueError('news raw original reference')
+            digest_value = _pointer(originals[ref], raw_link['sha256Pointer'])
+            if type(digest_value) is not str or digest_value.upper() != artifacts[raw_ref]['sha256']:
+                raise ValueError('news raw original/metadata digest')
+            raw_refs.append(raw_ref)
+        values = {}
+        for field, pointer in origin['fields'].items():
+            if pointer is None:
+                target = (reasons if field in _NEWS_CORE_FIELDS else relation_reasons
+                          if field in ('eventId', 'corrects', 'duplicateOf') else notes)
+                target.append('NEWS_ORIGIN_FIELD_UNCONFIRMED:' + field)
+                continue
+            values[field] = _pointer(originals[ref], pointer)
+        for key in ('title', 'source', 'originalDocumentUrl', 'sourceKind'):
+            if key in values and (type(values[key]) is not str or values[key] != item[key]):
+                raise ValueError('news original field changed: ' + key)
+        for key in ('publishedAt', 'retrievedAt'):
+            if key in values:
+                normalized = material.parse_material_datetime(values[key])
+                if normalized != item[key]:
+                    raise ValueError('news normalized original time changed: ' + key)
+        # The specification asks to retain event date; it does not require an
+        # aware instant or let event date replace original publication time.
+        if 'eventAt' not in values or values['eventAt'] is None:
+            notes.append('NEWS_EVENT_DATE_UNCONFIRMED')
+        url = item['originalDocumentUrl']
+        if not url.strip():
+            reasons.append('NEWS_ORIGINAL_URL_UNCONFIRMED')
+            continue
+        event = values.get('eventId')
+        if type(event) is not str or not event.strip():
+            relation_reasons.append('NEWS_EVENT_ID_UNCONFIRMED')
+            continue
+        if 'corrects' not in values or 'duplicateOf' not in values:
+            relation_reasons.append('NEWS_RELATION_FIELDS_UNCONFIRMED')
+            continue
+        parents = (values['corrects'], values['duplicateOf'])
+        if any(v is not None and (type(v) is not str or not v) for v in parents):
+            raise ValueError('news relation target')
+        if all(v is not None for v in parents):
+            raise ValueError('news ambiguous relation')
+        if position not in eligible:
+            continue
+        record = (item, event, parents[0], parents[1], origin['list'],
+                  artifacts[ref]['sha256'], origin['fields'])
+        if url in records:
+            # Repeated exact originals do not become independent materials.
+            prior = records[url]
+            if (prior[1:4] != record[1:4] or prior[5:] != record[5:]
+                    or any(prior[0][key] != item[key]
+                           for key in ('title', 'source', 'publishedAt', 'sourceKind'))):
+                ambiguous_urls.add(url)
+                relation_reasons.append('NEWS_URL_HAS_UNRESOLVED_ORIGINAL_EDITIONS')
+        else:
+            records[url] = record
+    for field in binding['fieldRefs']:
+        ref = field['artifactRef']
+        if ref not in originals:
+            originals[ref] = _producer_json(verified[ref], fractional=True)
+        _pointer(originals[ref], field['field'])
+    groups, superseded, duplicates = {}, set(), set()
+    for url, record in records.items():
+        item, event, corrects, duplicate, name = record[:5]
+        parent = corrects or duplicate
+        if parent is not None:
+            if parent not in records or parent in ambiguous_urls:
+                relation_reasons.append('NEWS_RELATION_TARGET_UNCONFIRMED')
+            elif records[parent][1] != event:
+                raise ValueError('news relation event conflict')
+            else:
+                if corrects is not None:
+                    try:
+                        if _producer_time(item['publishedAt']) < _producer_time(records[parent][0]['publishedAt']):
+                            raise ValueError('news correction precedes original')
+                    except ValueError as error:
+                        if str(error) == 'news correction precedes original':
+                            raise
+                        relation_reasons.append('NEWS_CORRECTION_TIME_UNCONFIRMED')
+                    superseded.add(parent)
+                else:
+                    duplicates.add(url)
+        chain, current = set(), url
+        while current in records:
+            if current in chain:
+                raise ValueError('news relation cycle')
+            chain.add(current)
+            current = records[current][2] or records[current][3]
+            if current is None:
+                break
+        groups.setdefault(event, []).append(url)
+    selected = {name: [] for name in _NEWS_LISTS}
+    for members in groups.values():
+        active = [url for url in members if url not in superseded
+                  and url not in duplicates and url not in ambiguous_urls]
+        if len(active) != 1:
+            relation_reasons.append('NEWS_EVENT_RELATION_UNCONFIRMED')
+            continue
+        item, _, _, _, name = records[active[0]][:5]
+        # Project only fields used by the existing summary. All extra fields
+        # and exact fractional tokens stay in the retained complete originals.
+        selected[name].append({key: item[key] for key in _NEWS_NATIVE_FIELDS})
+    summary = material.summarize_material_items(**selected)
+    all_selected = [item for name in _NEWS_LISTS for item in selected[name]]
+    # The producer's display summary stays capped at 8; the existing gate sees
+    # every selected original, including official material beyond that display.
+    gate_input = dict(summary, items=all_selected)
+    gate = (has_current_day_official_material(gate_input, now=now,
+            input_cutoff=capture['inputCutoff'])
+            if policy == 'A_JP_CURRENT_DAY_OFFICIAL_MATERIAL' else None)
+    policy_reasons = []
+    if policy == 'A_JP_CURRENT_DAY_OFFICIAL_MATERIAL':
+        policy_reasons.extend(relation_reasons)
+        if definition['market'] != 'JP':
+            policy_reasons.append('NEWS_JP_GATE_NOT_APPLICABLE')
+        if not gate:
+            policy_reasons.append('NEWS_A_CURRENT_DAY_GATE_NOT_MET')
+    if not slots:
+        reasons.append('NEWS_INPUT_EMPTY')
+    summary_raw = json.dumps(summary, ensure_ascii=False, sort_keys=True,
+                             separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return dict(bindingId=binding['id'], role='news', captureRef=capture_ref,
+        nativeStatus=('CURRENT_DAY_GATE_MET' if gate else 'CURRENT_DAY_GATE_NOT_MET')
+            if policy == 'A_JP_CURRENT_DAY_OFFICIAL_MATERIAL' else
+            ('REFERENCE_FIELDS_UNCONFIRMED' if reasons else 'REFERENCE_FIELDS_LINKED'),
+        reviewAvailability='UNKNOWN' if reasons else 'AVAILABLE',
+        gatePolicy=policy, requiredGateMet=not reasons and not policy_reasons,
+        policyReasons=list(dict.fromkeys(policy_reasons)),
+        relationStatus='UNCONFIRMED' if relation_reasons else 'MAPPED_REFERENCE_SUBSET',
+        relationReasons=list(dict.fromkeys(relation_reasons)),
+        notes=list(dict.fromkeys(notes)), rawOriginalRefs=list(dict.fromkeys(raw_refs)),
+        observationAvailability='UNKNOWN', reasons=list(dict.fromkeys(reasons)),
+        inputRefs=binding['inputRefs'], outputRefs=binding['outputRefs'],
+        completeListRefs=capture['lists'], completeItemCount=len(slots),
+        excludedByReferenceTimeCount=excluded_count,
+        selectedEventCount=None if relation_reasons else len(all_selected),
+        displayItemCount=None if relation_reasons else len(summary['items']),
+        summarySHA256=None if relation_reasons else _hash(summary_raw),
+        summaryScope='NORMALIZED_FIELD_PROJECTION_FULL_INPUTS_RETAINED',
+        gateInput='RESOLVED_ORIGINALS_FOR_EXPLICIT_A_POLICY_ONLY',
+        originalRelations='EXPLICIT_SUPPLIED_FIELD_REFERENCES_NOT_PROVIDER_AUTHENTICATION',
+        normalization='EXISTING_PURE_TIME_AGE_TONE_HELPERS; CALENDAR_ELIGIBILITY_NOT_REEXECUTED',
+        declaredDecisionEligibilityVerified=False, executionProven=False,
+        freshness='EXPLICIT_A_POLICY_ONLY' if policy == 'A_JP_CURRENT_DAY_OFFICIAL_MATERIAL'
+            else 'NO_FRESHNESS_POLICY_INFERRED',
+        performanceAccepted=False, tradeEligibilityAccepted=False, ordersAuthorized=False)
+
+
+def _news_document(request, retained):
+    _fields(request, ('version', 'retentionContract', 'definition', 'now',
+        'artifacts', 'bindings', 'checkBindings', 'connections', 'newsConnections'))
+    if type(request['newsConnections']) is not list:
+        raise ValueError('news connections')
+    base = {key: value for key, value in request.items() if key != 'newsConnections'}
+    base['version'] = CONNECTED_COMPOSITION_VERSION
+    document, held = _connected_prepare(base, retained)
+    verified = {item['id']: raw for item, raw in zip(request['artifacts'], held)}
+    artifacts = {item['id']: item for item in request['artifacts']}
+    bindings = {item['id']: item for item in request['bindings']}
+    facts = {item['bindingId']: item for item in document['producerFacts']}
+    news_ids = []
+    for connection in request['newsConnections']:
+        _fields(connection, ('bindingId', 'captureRef', 'gateSourceRef', 'gatePolicy'))
+        identifier = connection['bindingId']
+        if type(identifier) is not str or identifier not in bindings or identifier in facts:
+            raise ValueError('unique news binding')
+        fact = _news_projection(connection, bindings[identifier], verified, artifacts,
+                                request['definition'], _time(request['now']))
+        facts[identifier] = fact
+        news_ids.append(identifier)
+    declarations = {entry['checkId']: entry for entry in request['checkBindings']}
+    for check, assessment in zip(document['plan']['definition']['checks'], document['checkAssessments']):
+        entry = declarations[check['id']]
+        selected = [facts.get(identifier) for identifier in entry['bindingIds']]
+        news = [fact for fact in selected if fact is not None and fact['role'] == 'news']
+        if not entry['newsRequired'] and not news:
+            continue
+        # Rebuild only the new news-dependent assessments. Preserve declared
+        # UNKNOWN/NOT_AVAILABLE, other producer limitations, and old DATA rules.
+        reasons = [reason for reason in assessment['reasons'] if reason not in
+                   ('NEWS_PRODUCER_CONTRACT_UNCONFIRMED', 'PRODUCER_OUTPUT_NOT_CONNECTED')]
+        if any(fact is None for fact in selected):
+            reasons.append('PRODUCER_OUTPUT_NOT_CONNECTED')
+        for fact in news:
+            reasons.extend(fact['reasons'])
+        if entry['purpose'] == 'OBSERVATION' and news:
+            reasons.append('NEWS_IS_NOT_TECHNICAL_OBSERVATION')
+        if entry['purpose'] == 'RESEARCH' and not any(
+                fact and fact['role'] in ('research', 'journal') for fact in selected):
+            reasons.append('RESEARCH_OUTPUT_NOT_CONNECTED')
+        required_missing = entry['newsRequired'] and (
+            not news or any(not fact['requiredGateMet'] for fact in news))
+        if required_missing:
+            for fact in news:
+                reasons.extend(fact['policyReasons'])
+            reasons.append('NEWS_REQUIRED_INPUT_NOT_ESTABLISHED')
+        availability = assessment['declaredAvailability']
+        if required_missing:
+            availability = 'NOT_AVAILABLE'
+        elif reasons and availability == 'AVAILABLE':
+            availability = 'UNKNOWN'
+        check['availability'] = availability
+        assessment.update(disposition='SKIP' if required_missing else
+            'WAIT' if availability != 'AVAILABLE' else 'REVIEW',
+            effectiveAvailability=availability, reasons=list(dict.fromkeys(reasons)),
+            producerFactsInterpreted=bool(selected) and all(fact is not None for fact in selected))
+    document['plan']['state'] = _state(document['plan']['definition'], _time(request['now']), [])
+    document.update(version=NEWS_COMPOSITION_VERSION, request=request,
+        producerFacts=list(facts.values()), news=dict(status='CONNECTED_REFERENCE_SUBSET',
+            bindingIds=news_ids, px11Status='PARTIAL_REFERENCE_NORMALIZATION_AGGREGATE_GATE',
+            completePX11Accepted=False, producerAuthentication=False))
+    return document, held
+
+
+def _validated_composition(previous_raw, retained_artifacts, expected_previous_sha256):
+    if (type(previous_raw) is not bytes or not 0 < len(previous_raw) <= MAX_BYTES or
+            type(expected_previous_sha256) is not str or
+            expected_previous_sha256 != _hash(previous_raw)):
+        raise ValueError('retained composition missing or changed')
+    previous = _load(previous_raw)
+    if type(previous) is not dict or 'request' not in previous or 'plan' not in previous:
+        raise ValueError('composed plan')
+    expected, held = _composition_prepare(previous['request'], retained_artifacts)
+    prior_plan = previous['plan']
+    if type(prior_plan) is not dict or type(prior_plan.get('history')) is not list:
+        raise ValueError('composed plan history')
+    if len(prior_plan['history']) > MAX_HISTORY:
+        raise ValueError('history bound')
+    replay = _dump(expected['plan'])
+    for entry in prior_plan['history']:
+        if type(entry) is not dict or 'event' not in entry:
+            raise ValueError('history entry')
+        replay = _advance(replay, _dump(entry['event']))
+    expected['plan'] = _load(replay)
+    if _dump(expected) != previous_raw:
+        raise ValueError('composition/reference/history changed')
+    return expected, held, replay
+
+
+def explain_news_data(composition_raw, retained_artifacts, *,
+                      expected_composition_sha256, ai_response_raw=None):
+    """Fixed explanation from rechecked DATA. No AI call or free-text evaluation.
+    An optional AI response may only order the complete set of existing facts.
+    Values, references, prohibitions and checks always come from verified DATA.
+    """
+    document, held, _ = _validated_composition(
+        composition_raw, retained_artifacts, expected_composition_sha256)
+    facts = {}
+    for fact in document.get('producerFacts', []):
+        if fact['role'] == 'news':
+            facts[fact['bindingId']] = dict(evidenceId=fact['bindingId'],
+                inputRefs=fact['inputRefs'], outputRefs=fact['outputRefs'],
+                originalRawRefs=fact.get('rawOriginalRefs', []),
+                referenceStatus=fact['reviewAvailability'],
+                requirementMet=fact['requiredGateMet'],
+                policy=fact['gatePolicy'], relationStatus=fact['relationStatus'])
+    order = list(facts)
+    mode, reason = 'FIXED_TEMPLATE', 'AI_NOT_SUPPLIED'
+    if ai_response_raw is not None:
+        try:
+            reply = _load(ai_response_raw)
+            _fields(reply, ('schema', 'factOrder'))
+            selected = reply['factOrder']
+            if (reply['schema'] != 'NEWS_FACT_ORDER_CANDIDATE_V1'
+                    or type(selected) is not list
+                    or any(type(value) is not str for value in selected)
+                    or len(selected) != len(facts) or set(selected) != set(facts)):
+                raise ValueError('exact existing fact selection')
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            reason = 'AI_RESPONSE_REJECTED'
+        else:
+            order, mode, reason = selected, 'VERIFIED_FACT_ORDER_ONLY', None
+    return _dump(dict(schema='NEWS_FIXED_EXPLANATION_CANDIDATE_V1',
+        compositionSHA256=expected_composition_sha256, mode=mode, reason=reason,
+        facts=[facts[identifier] for identifier in order],
+        shortTermHypotheses=[], longTermBusinessPoints=[], counterScenarios=[],
+        requiredChecks=document['checkAssessments'],
+        predictedPriceRange=None, marketConsensusComparison=None, pricedIn=None,
+        calculationAndProhibitionsChanged=False, freeTextAIClaimsAccepted=False,
+        producerAuthentication=False, performanceAccepted=False,
+        tradeEligibilityAccepted=False, ordersAuthorized=False))
